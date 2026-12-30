@@ -1,4 +1,4 @@
-"""Phase 39 — Dockerized Headless-Browser E2E UI Suite for AEGIS Console v2.
+"""Phase 39 — Dockerized Headless-Browser E2E UI Suite for oh-my-security Console.
 
 Runs Chromium via Playwright inside Docker (`--profile e2e`) against the live
 `soc-dashboard` service on `mini-soc-net`, verifying:
@@ -184,7 +184,9 @@ def test_airgap_security_headers_and_login_flow(
     assert headers.get("x-content-type-options", "").lower() == "nosniff"
     assert headers.get("referrer-policy", "").lower() == "no-referrer"
 
-    # Unauthenticated visit renders LoginScreen
+    # Unauthenticated visit renders LoginScreen with oh-my-security branding
+    expect(page).to_have_title("oh-my-security — Security Console")
+    expect(page.get_by_role("heading", name="oh-my-security", exact=True)).to_be_visible()
     expect(page.get_by_text("Local AI Security Console")).to_be_visible()
     expect(page.get_by_role("button", name="Sign in")).to_be_visible()
 
@@ -200,7 +202,32 @@ def test_airgap_security_headers_and_login_flow(
     page.get_by_role("button", name="Sign in").click()
 
     expect(page.get_by_role("heading", name="Overview", exact=True)).to_be_visible()
+    expect(page.locator("aside").get_by_text("oh-my-security", exact=True)).to_be_visible()
     expect(page.get_by_text("Connected", exact=True)).to_be_visible(timeout=15_000)
+
+    # Verify narrow mobile header keeps oh-my-security single-line with un-squished icon
+    page.set_viewport_size({"width": 320, "height": 568})
+    pause_btn = page.locator('header button[title*="Freeze"]')
+    pause_btn.click()
+    mobile_brand = page.locator("header").get_by_text("oh-my-security", exact=True)
+    expect(mobile_brand).to_be_visible()
+    mobile_metrics = page.evaluate(
+        """() => {
+            const hdr = document.querySelector('header');
+            const brand = hdr.querySelector('span.truncate');
+            const svg = brand.previousElementSibling;
+            return {
+                headerOverflow: hdr.scrollWidth > hdr.clientWidth,
+                brandHeight: brand.getBoundingClientRect().height,
+                svgWidth: svg.getBoundingClientRect().width,
+            };
+        }"""
+    )
+    assert not mobile_metrics["headerOverflow"], f"Mobile header overflowed: {mobile_metrics}"
+    assert mobile_metrics["brandHeight"] <= 20, f"Mobile wordmark wrapped: {mobile_metrics}"
+    assert mobile_metrics["svgWidth"] >= 15.5, f"Mobile shield icon squished: {mobile_metrics}"
+    pause_btn.click()
+    page.set_viewport_size({"width": 1280, "height": 900})
 
     # Posture grade & score loaded (not placeholder "—"; supports A+ through F)
     posture_card = page.locator("section").first

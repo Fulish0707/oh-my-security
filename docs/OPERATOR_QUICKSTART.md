@@ -1,6 +1,6 @@
-# AEGIS v2.0 Operator Quickstart
+# oh-my-security v2.0 Operator Quickstart
 
-Deploy **AEGIS (Air-Gapped Autonomous Local AI Safeguard)** in front of any HTTP API in under 5 minutes.
+Deploy **oh-my-security** in front of any HTTP API in under 5 minutes.
 
 ---
 
@@ -14,7 +14,7 @@ docker compose --profile llm up -d --build
 Invoke-RestMethod http://localhost:3000/api/health/stack | ConvertTo-Json -Depth 4
 ```
 
-- **AEGIS Console v2:** `http://localhost:3000` (default dev credentials: `admin` / `aegis-admin`)
+- **oh-my-security Console:** `http://localhost:3000` (default dev credentials: `admin` / `aegis-admin`)
 - **Guard Proxy (drop-in HTTP reverse proxy):** `http://localhost:8088` → forwards to `UPSTREAM_URL` (default `http://target-api:8000`)
 - **Blue Core API (localhost only):** `http://127.0.0.1:8001`
 
@@ -55,7 +55,7 @@ bash scripts/airgap_bundle.sh load ./aegis-airgap-bundle
 # Windows PowerShell 5.1
 .\scripts\airgap_bundle.ps1 -Action load -BundleDir .\aegis-airgap-bundle
 ```
-AEGIS Console v2 serves 100% of assets locally with strict CSP (`default-src 'self'`) and zero external CDNs or telemetry.
+The oh-my-security console serves 100% of assets locally with strict CSP (`default-src 'self'`) and zero external CDNs or telemetry.
 
 ---
 

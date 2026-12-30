@@ -84,7 +84,7 @@ export default function App() {
   if (aegis.auth === null) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#09090b] font-mono text-xs text-zinc-500">
-        Loading AEGIS…
+        Loading…
       </div>
     );
   }
@@ -135,7 +135,7 @@ export default function App() {
             <Shield className="h-4 w-4 text-zinc-100" />
           </div>
           <div className="leading-none">
-            <p className="text-xs font-semibold tracking-wider text-white">AEGIS</p>
+            <p className="text-xs font-semibold tracking-tight text-white">oh-my-security</p>
             <p className="mt-0.5 text-[10px] text-zinc-500">Security Console</p>
           </div>
         </div>
@@ -180,16 +180,18 @@ export default function App() {
         {/* Slim Top Status Bar */}
         <header className="sticky top-0 z-20 flex h-[52px] items-center justify-between gap-3 border-b border-zinc-800 bg-[#09090b]/95 px-4 backdrop-blur lg:px-6">
           <div className="flex min-w-0 items-center gap-3">
-            <div className="flex items-center gap-2 lg:hidden">
-              <Shield className="h-4 w-4 text-zinc-100" />
-              <span className="text-xs font-semibold tracking-wider text-white">AEGIS</span>
+            <div className="flex min-w-0 items-center gap-2 lg:hidden">
+              <Shield className="h-4 w-4 shrink-0 text-zinc-100" />
+              <span className="truncate text-xs font-semibold tracking-tight text-white">
+                oh-my-security
+              </span>
             </div>
             <div className="hidden min-w-0 sm:block">
               <h1 className="truncate text-sm font-semibold text-white">{meta.title}</h1>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <span
               className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-400"
               title={aegis.connected ? "Live stream connected" : "Reconnecting"}
@@ -382,6 +384,7 @@ export default function App() {
               onRevokeApiToken={aegis.revokeApiToken}
               onCopy={aegis.copyText}
               onTestWebhook={aegis.testWebhook}
+              onTestSiem={aegis.testSiem}
               onSendDigest={aegis.sendDigest}
               onImportConfig={aegis.importConfig}
               onClearDlq={aegis.clearDlq}

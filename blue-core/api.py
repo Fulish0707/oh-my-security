@@ -45,7 +45,17 @@ from auth import (
 )
 from config import redis_from_url_kwargs, settings
 from ledger import IncidentLedger
-from models import RawLogEvent, SLMVerdict
+from metrics_exporter import render_prometheus_metrics
+from models import (
+    DecisionAdvice,
+    ExtractedFeatures,
+    RawLogEvent,
+    SLMVerdict,
+    SlidingWindowFeatures,
+    Tier1Event,
+    ValidatedAlert,
+)
+from siem import VALID_SIEM_FORMATS, format_cef, format_jsonl
 from tier1_filter import CANARY_ENDPOINTS, Tier1Filter
 from url_safety import (
     WebhookSSRFError,
@@ -144,6 +154,13 @@ class RuntimeSettingsRequest(BaseModel):
     deceive_ttl_seconds: int | None = None
     auto_containment_max_per_5m: int | None = None
     digest_interval_hours: int | None = None
+    siem_sink_url: str | None = None
+    siem_format: str | None = None
+
+
+class SiemTestRequest(BaseModel):
+    siem_sink_url: str | None = None
+    siem_format: str | None = None
 
 
 class WebhookTestRequest(BaseModel):
@@ -1217,6 +1234,9 @@ async def _load_runtime_settings(client: redis.Redis) -> dict[str, Any]:
     deceive_ttl = int(stored.get("deceive_ttl_seconds", str(settings.deceive_ttl_seconds)))
     cb_limit = int(stored.get("auto_containment_max_per_5m", str(settings.auto_containment_max_per_5m)))
     digest_interval = int(stored.get("digest_interval_hours", str(settings.digest_interval_hours)))
+    siem_sink_url = stored.get("siem_sink_url", settings.siem_sink_url)
+    raw_siem_fmt = str(stored.get("siem_format", settings.siem_format) or "jsonl").strip().lower()
+    siem_format = raw_siem_fmt if raw_siem_fmt in VALID_SIEM_FORMATS else "jsonl"
     using_default = await _is_using_default_password(client)
     return {
         "webhook_url": webhook_url,
@@ -1226,6 +1246,10 @@ async def _load_runtime_settings(client: redis.Redis) -> dict[str, Any]:
         "deceive_ttl_seconds": deceive_ttl,
         "auto_containment_max_per_5m": cb_limit,
         "digest_interval_hours": digest_interval,
+        "siem_sink_url": siem_sink_url,
+        "siem_sink_url_configured": bool((siem_sink_url or "").strip()),
+        "siem_sink_url_preview": _mask_webhook_url(siem_sink_url),
+        "siem_format": siem_format,
         "using_default_password": using_default,
     }
 
@@ -1891,6 +1915,7 @@ async def get_settings() -> dict[str, Any]:
     client = _get_redis(app)
     cfg = await _load_runtime_settings(client)
     cfg.pop("webhook_url", None)
+    cfg.pop("siem_sink_url", None)
     return cfg
 
 
@@ -1928,6 +1953,42 @@ async def update_settings(payload: RuntimeSettingsRequest) -> dict[str, Any]:
                 # on outbound delivery.
                 pass
         await client.hset(settings.runtime_settings_key, "webhook_url", url)
+    if payload.siem_sink_url is not None:
+        s_url = payload.siem_sink_url.strip()
+        if s_url:
+            try:
+                s_url = validate_webhook_url(
+                    s_url,
+                    allow_private_cidrs=settings.webhook_allow_private_cidrs,
+                    resolve_dns=False,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            parsed_s = urlparse(s_url)
+            s_host = (parsed_s.hostname or "").strip()
+            s_port = parsed_s.port or (443 if parsed_s.scheme == "https" else 80)
+            resolver = getattr(app.state, "webhook_dns_resolver", None)
+            try:
+                await resolve_and_validate_webhook_ips(
+                    s_host,
+                    s_port,
+                    allow_private_cidrs=settings.webhook_allow_private_cidrs,
+                    dns_timeout=2.0,
+                    resolver=resolver,
+                )
+            except WebhookSSRFError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                pass
+        await client.hset(settings.runtime_settings_key, "siem_sink_url", s_url)
+    if payload.siem_format is not None:
+        fmt = payload.siem_format.strip().lower()
+        if fmt not in VALID_SIEM_FORMATS:
+            raise HTTPException(
+                status_code=400,
+                detail="siem_format must be 'jsonl' or 'cef'",
+            )
+        await client.hset(settings.runtime_settings_key, "siem_format", fmt)
     if payload.webhook_cooldown_seconds is not None:
         val = max(10, min(int(payload.webhook_cooldown_seconds), 86400))
         await client.hset(settings.runtime_settings_key, "webhook_cooldown_seconds", str(val))
@@ -1942,7 +2003,137 @@ async def update_settings(payload: RuntimeSettingsRequest) -> dict[str, Any]:
         await client.hset(settings.runtime_settings_key, "digest_interval_hours", str(val))
     cfg = await _load_runtime_settings(client)
     cfg.pop("webhook_url", None)
+    cfg.pop("siem_sink_url", None)
     return cfg
+
+
+@app.post("/api/settings/siem/test", dependencies=[Depends(require_api_key)])
+async def test_siem_sink(payload: SiemTestRequest | None = None) -> dict[str, Any]:
+    client = _get_redis(app)
+    cfg = await _load_runtime_settings(client)
+    target = (
+        payload.siem_sink_url.strip()
+        if (payload and payload.siem_sink_url is not None and payload.siem_sink_url.strip())
+        else str(cfg.get("siem_sink_url", "")).strip()
+    )
+    if not target:
+        raise HTTPException(status_code=400, detail="No siem_sink_url configured")
+    raw_fmt = (
+        payload.siem_format.strip().lower()
+        if (payload and payload.siem_format is not None and payload.siem_format.strip())
+        else str(cfg.get("siem_format", "jsonl")).strip().lower()
+    )
+    if raw_fmt not in VALID_SIEM_FORMATS:
+        raise HTTPException(status_code=400, detail="siem_format must be 'jsonl' or 'cef'")
+    try:
+        target = validate_webhook_url(
+            target,
+            allow_private_cidrs=settings.webhook_allow_private_cidrs,
+            resolve_dns=False,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    sample_event = Tier1Event(
+        request_id="siem-test-event",
+        timestamp=now_iso,
+        client_ip="198.51.100.1",
+        method="GET",
+        endpoint="/api/v1/healthcheck",
+        status_code=200,
+        response_size_bytes=128,
+        features=ExtractedFeatures(
+            query_length=0,
+            body_length=0,
+            entropy=0.0,
+            url_decode_depth=0,
+            suspicious_tokens=[],
+            delimiter_tag="DATA_0000000000000000",
+            isolated_payload="<DATA_0000000000000000></DATA_0000000000000000>",
+        ),
+        window=SlidingWindowFeatures(
+            req_count_1m=1,
+            req_count_5m=1,
+            cumulative_pii_bytes_5m=0,
+            error_4xx_ratio_5m=0.0,
+            unique_offsets_5m=0,
+        ),
+        prompt_injection_detected=False,
+        injection_reasons=[],
+        tier1_reasons=["siem_connectivity_test"],
+        triage_priority="P2",
+    )
+    sample_alert = ValidatedAlert(
+        request_id="siem-test-event",
+        timestamp=now_iso,
+        client_ip="198.51.100.1",
+        endpoint="/api/v1/healthcheck",
+        risk_score=10,
+        is_malicious=False,
+        attack_type="SIEM Connectivity Test",
+        prompt_injection_detected=False,
+        mitre_attack_id="T0000",
+        evidence="Synthetic test event verifying SIEM forwarding.",
+        recommended_action="ALERT_ONLY",
+        proposed_rule="",
+        validator_decision="APPROVED",
+        validator_reason="siem_test",
+        advice=DecisionAdvice(
+            verdict_tier="DO_NOT_BLOCK",
+            traffic_profile="PURE_ATTACKER",
+            harm_level="PROBE",
+            headline="SIEM connectivity test",
+            impact="No impact (synthetic test).",
+            normal_user_likelihood="POSSIBLE",
+            recommended_step="Verify receipt in SIEM.",
+            needs_attention=False,
+            benign_count_5m=1,
+            suspicious_count_5m=0,
+        ),
+    )
+    line = (
+        format_cef(sample_event, sample_alert, {"action": "TEST"})
+        if raw_fmt == "cef"
+        else format_jsonl(sample_event, sample_alert, {"action": "TEST"})
+    )
+    content_type = (
+        "text/plain; charset=utf-8"
+        if raw_fmt == "cef"
+        else "application/x-ndjson; charset=utf-8"
+    )
+    transport = getattr(app.state, "webhook_test_transport", None)
+    try:
+        async with build_webhook_client(
+            timeout=3.0,
+            allow_private_cidrs=settings.webhook_allow_private_cidrs,
+            transport=transport,
+        ) as hc:
+            r = await hc.post(
+                target,
+                content=(line + "\n").encode("utf-8"),
+                headers={"Content-Type": content_type},
+            )
+        ok = r.status_code < 400
+        return {
+            "ok": ok,
+            "format": raw_fmt,
+            "status_code": r.status_code,
+            "detail": (
+                f"SIEM {raw_fmt.upper()} event delivered"
+                if ok
+                else f"Target returned HTTP {r.status_code}"
+            ),
+        }
+    except WebhookSSRFError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except httpx.HTTPError as exc:
+        return {
+            "ok": False,
+            "format": raw_fmt,
+            "status_code": None,
+            "detail": f"Delivery failed: {type(exc).__name__}",
+        }
 
 
 @app.post("/api/settings/webhook/test", dependencies=[Depends(require_api_key)])
@@ -1999,6 +2190,35 @@ async def _probe_http_ok(url: str) -> bool:
         return False
 
 
+async def _fetch_consumer_pending(client: redis.Redis) -> int:
+    xpending_fn = getattr(client, "xpending", None)
+    if not callable(xpending_fn):
+        return 0
+    try:
+        info = await xpending_fn(settings.log_stream_key, settings.consumer_group)
+        if isinstance(info, dict):
+            return max(0, int(info.get("pending", 0) or 0))
+        return 0
+    except Exception:
+        return 0
+
+
+async def _fetch_telemetry(client: redis.Redis) -> dict[str, Any]:
+    hgetall_fn = getattr(client, "hgetall", None)
+    if not callable(hgetall_fn):
+        return {"slm_last_latency_ms": 0.0, "slm_warmup_fallbacks_total": 0}
+    try:
+        raw = await hgetall_fn(settings.telemetry_key) or {}
+        return {
+            "slm_last_latency_ms": float(raw.get("slm_last_latency_ms", 0.0) or 0.0),
+            "slm_warmup_fallbacks_total": int(
+                raw.get("slm_warmup_fallbacks_total", 0) or 0
+            ),
+        }
+    except Exception:
+        return {"slm_last_latency_ms": 0.0, "slm_warmup_fallbacks_total": 0}
+
+
 @app.get("/api/health/stack", dependencies=[Depends(require_read_auth)])
 async def get_stack_health() -> dict[str, Any]:
     client = _get_redis(app)
@@ -2015,6 +2235,8 @@ async def get_stack_health() -> dict[str, Any]:
         _probe_http_ok(f"{settings.guard_proxy_url.rstrip('/')}/guard/health"),
     )
     dlq_count = int(await client.xlen(settings.dlq_stream_key)) if callable(getattr(client, "xlen", None)) else 0
+    consumer_pending = await _fetch_consumer_pending(client)
+    telemetry = await _fetch_telemetry(client)
     ledger_summary = _get_ledger(app).summary()
     autopilot_mode = await _fetch_autopilot_mode(client)
     using_default_password = await _is_using_default_password(client)
@@ -2063,6 +2285,8 @@ async def get_stack_health() -> dict[str, Any]:
             "guard_proxy": proxy_ok,
         },
         "dlq_count": dlq_count,
+        "consumer_pending": consumer_pending,
+        "slm_last_latency_ms": telemetry["slm_last_latency_ms"],
         "ledger_total": ledger_summary.get("total", 0),
         "autopilot_mode": autopilot_mode,
         "using_default_password": using_default_password,
@@ -2071,6 +2295,75 @@ async def get_stack_health() -> dict[str, Any]:
         "posture_recommendations": recommendations,
         "checked_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
+
+
+@app.get("/metrics", dependencies=[Depends(require_read_auth)])
+async def get_prometheus_metrics() -> Response:
+    client = _get_redis(app)
+    metrics = await fetch_metrics(client)
+    stack = await get_stack_health()
+    telemetry = await _fetch_telemetry(client)
+    ledger_summary = _get_ledger(app).summary()
+
+    active_deceptions = 0
+    hgetall_fn = getattr(client, "hgetall", None)
+    if callable(hgetall_fn):
+        now_dt = datetime.now(timezone.utc)
+        for val in (await hgetall_fn(settings.deceive_key)).values():
+            try:
+                exp = json.loads(val).get("expires_at")
+                if not exp:
+                    active_deceptions += 1
+                else:
+                    exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                    if now_dt < exp_dt:
+                        active_deceptions += 1
+            except (ValueError, TypeError):
+                active_deceptions += 1
+
+    smembers_fn = getattr(client, "smembers", None)
+    allowlist_count = (
+        len(await smembers_fn(settings.allowlist_key))
+        if callable(smembers_fn)
+        else 0
+    )
+    hlen_fn = getattr(client, "hlen", None)
+    route_policies_total = (
+        int(await hlen_fn(settings.route_policies_key))
+        if callable(hlen_fn)
+        else len(await hgetall_fn(settings.route_policies_key))
+        if callable(hgetall_fn)
+        else 0
+    )
+    custom_rules_total = (
+        int(await hlen_fn(settings.custom_rules_key))
+        if callable(hlen_fn)
+        else len(await hgetall_fn(settings.custom_rules_key))
+        if callable(hgetall_fn)
+        else 0
+    )
+
+    body = render_prometheus_metrics(
+        {
+            **metrics,
+            "active_deceptions": active_deceptions,
+            "allowlist_count": allowlist_count,
+            "route_policies_total": route_policies_total,
+            "custom_rules_total": custom_rules_total,
+            "consumer_pending": stack["consumer_pending"],
+            "posture_score": stack["posture_score"],
+            "components": stack["components"],
+            "ledger_summary": ledger_summary,
+            "slm_last_latency_ms": telemetry["slm_last_latency_ms"],
+            "slm_warmup_fallbacks_total": telemetry["slm_warmup_fallbacks_total"],
+        }
+    )
+    return Response(
+        content=body,
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 
 @app.post("/api/dlq/clear")

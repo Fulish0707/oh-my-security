@@ -139,6 +139,9 @@ export interface RuntimeSettings {
   deceive_ttl_seconds: number;
   auto_containment_max_per_5m: number;
   digest_interval_hours?: number;
+  siem_sink_url_configured?: boolean;
+  siem_sink_url_preview?: string;
+  siem_format?: "jsonl" | "cef";
   using_default_password?: boolean;
 }
 
@@ -150,6 +153,8 @@ export interface StackHealth {
     guard_proxy: boolean;
   };
   dlq_count: number;
+  consumer_pending?: number;
+  slm_last_latency_ms?: number;
   ledger_total: number;
   autopilot_mode: AutopilotMode;
   using_default_password?: boolean;

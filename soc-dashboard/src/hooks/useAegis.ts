@@ -727,6 +727,8 @@ export function useAegis() {
       deceive_ttl_seconds?: number;
       auto_containment_max_per_5m?: number;
       digest_interval_hours?: number;
+      siem_sink_url?: string;
+      siem_format?: "jsonl" | "cef";
     }) => {
       const res = await fetch("/api/settings", {
         method: "PUT",
@@ -859,6 +861,30 @@ export function useAegis() {
         return { ok: Boolean(data.ok), detail: String(data.detail ?? "Done") };
       } catch {
         return { ok: false, detail: "Network error sending test alert" };
+      }
+    },
+    []
+  );
+
+  const testSiem = useCallback(
+    async (
+      overrideUrl?: string,
+      overrideFormat?: "jsonl" | "cef"
+    ): Promise<{ ok: boolean; detail: string }> => {
+      try {
+        const payload: Record<string, string> = {};
+        if (overrideUrl) payload.siem_sink_url = overrideUrl;
+        if (overrideFormat) payload.siem_format = overrideFormat;
+        const res = await fetch("/api/settings/siem/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) return { ok: false, detail: data.detail ?? "SIEM test failed" };
+        return { ok: Boolean(data.ok), detail: String(data.detail ?? "Done") };
+      } catch {
+        return { ok: false, detail: "Network error sending SIEM test" };
       }
     },
     []
@@ -1025,6 +1051,7 @@ export function useAegis() {
     createApiToken,
     revokeApiToken,
     testWebhook,
+    testSiem,
     sendDigest,
     runSelfTest,
     simulateAccess,

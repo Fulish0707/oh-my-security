@@ -21,6 +21,7 @@ from notifier import WebhookNotifier
 from rag.embedder import TextEmbedder
 from rag.loader import seed_knowledge_base
 from rag.retriever import ReadOnlyRAGRetriever
+from siem import SIEMSink
 from tier1_filter import Tier1Filter
 from url_safety import build_webhook_client, validate_webhook_url
 from validator import PolicyValidator
@@ -174,6 +175,25 @@ def _build_warmup_fallback_verdict(event: Tier1Event) -> SLMVerdict | None:
     return None
 
 
+async def _record_telemetry(
+    client: redis.Redis,
+    *,
+    slm_latency_ms: float | None = None,
+    warmup_fallback: bool = False,
+) -> None:
+    try:
+        if slm_latency_ms is not None and callable(getattr(client, "hset", None)):
+            await client.hset(
+                settings.telemetry_key,
+                "slm_last_latency_ms",
+                f"{max(0.0, slm_latency_ms):.2f}",
+            )
+        if warmup_fallback and callable(getattr(client, "hincrby", None)):
+            await client.hincrby(settings.telemetry_key, "slm_warmup_fallbacks_total", 1)
+    except Exception:
+        pass
+
+
 async def _handle_tier2_tier3(
     client: redis.Redis,
     result: Tier1Event,
@@ -182,6 +202,7 @@ async def _handle_tier2_tier3(
     validator: PolicyValidator,
     containment: AutoContainmentGuard | None = None,
     notifier: WebhookNotifier | None = None,
+    siem_sink: SIEMSink | None = None,
 ) -> tuple[bool, bool]:
     """Run Read-Only RAG -> Local SLM (or P2/warmup fast-path) -> Deterministic Validator.
 
@@ -202,10 +223,16 @@ async def _handle_tier2_tier3(
                 logger.warning("RAG retrieval failed for %s: %s", result.request_id, exc)
 
         try:
+            t_slm = time.perf_counter()
             verdict = await llm_client.analyze(result, rag_chunks)
+            await _record_telemetry(
+                client,
+                slm_latency_ms=(time.perf_counter() - t_slm) * 1000.0,
+            )
         except LLMClientError as exc:
             fallback_verdict = _build_warmup_fallback_verdict(result)
             if fallback_verdict is not None:
+                await _record_telemetry(client, warmup_fallback=True)
                 logger.warning(
                     json.dumps(
                         {
@@ -271,6 +298,8 @@ async def _handle_tier2_tier3(
         resp = await containment.maybe_respond(
             client, settings.blocklist_key, result, validated, validator
         )
+        if siem_sink is not None:
+            await siem_sink.emit(result, validated, resp, redis_client=client)
         if notifier is not None:
             await notifier.maybe_notify(
                 result,
@@ -283,19 +312,23 @@ async def _handle_tier2_tier3(
                 ),
                 redis_client=client,
             )
-    elif notifier is not None:
-        await notifier.maybe_notify(
-            result,
-            validated,
-            {
-                "action": "NONE",
-                "reason": "CONTAINMENT_DISABLED",
-                "offense_count": 0,
-                "ttl_seconds": 0,
-            },
-            autopilot_mode=settings.autopilot_mode,
-            redis_client=client,
-        )
+    else:
+        fallback_resp = {
+            "action": "NONE",
+            "reason": "CONTAINMENT_DISABLED",
+            "offense_count": 0,
+            "ttl_seconds": 0,
+        }
+        if siem_sink is not None:
+            await siem_sink.emit(result, validated, fallback_resp, redis_client=client)
+        if notifier is not None:
+            await notifier.maybe_notify(
+                result,
+                validated,
+                fallback_resp,
+                autopilot_mode=settings.autopilot_mode,
+                redis_client=client,
+            )
     return True, False
 
 
@@ -416,6 +449,7 @@ async def run_worker() -> None:
     validator: PolicyValidator | None = None
     containment: AutoContainmentGuard | None = None
     notifier: WebhookNotifier | None = None
+    siem_sink: SIEMSink | None = None
     ledger: IncidentLedger | None = None
     digest_task: asyncio.Task[None] | None = None
 
@@ -452,6 +486,14 @@ async def run_worker() -> None:
             timeout_seconds=settings.webhook_timeout_seconds,
             runtime_settings_key=settings.runtime_settings_key,
         )
+        siem_sink = SIEMSink(
+            sink_url=settings.siem_sink_url,
+            siem_format=settings.siem_format,
+            file_path=settings.siem_file_path,
+            timeout_seconds=settings.webhook_timeout_seconds,
+            runtime_settings_key=settings.runtime_settings_key,
+            allow_private_cidrs=settings.webhook_allow_private_cidrs,
+        )
         logger.info(
             "Tier 2/3 pipeline enabled (llama=%s, alerts=%s, dlq=%s)",
             settings.llama_server_url,
@@ -470,7 +512,14 @@ async def run_worker() -> None:
             try:
                 assert llm_client is not None and validator is not None
                 return await _handle_tier2_tier3(
-                    client, result, retriever, llm_client, validator, containment, notifier
+                    client,
+                    result,
+                    retriever,
+                    llm_client,
+                    validator,
+                    containment,
+                    notifier,
+                    siem_sink,
                 )
             except Exception as exc:
                 logger.warning("Tier 2/3 processing failed for %s: %s", entry_id, exc)
@@ -594,6 +643,8 @@ async def run_worker() -> None:
                 pass
         if notifier is not None:
             await notifier.aclose()
+        if siem_sink is not None:
+            await siem_sink.aclose()
         if llm_client is not None:
             await llm_client.aclose()
         await client.aclose()

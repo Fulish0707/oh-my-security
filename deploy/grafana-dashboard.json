@@ -1,0 +1,116 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Security Posture Score",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "targets": [{ "expr": "ohmysec_posture_score", "refId": "A" }],
+      "fieldConfig": { "defaults": { "min": 0, "max": 100, "unit": "none" }, "overrides": [] }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Tier 1 Noise Cut",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "targets": [{ "expr": "ohmysec_noise_cut_ratio", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "percentunit" }, "overrides": [] }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Active 403 Blocks",
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "targets": [{ "expr": "ohmysec_blocked_ips_active", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Active Decoy Traps",
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "targets": [{ "expr": "ohmysec_deceptions_active", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Consumer Group Lag",
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "targets": [{ "expr": "ohmysec_consumer_group_pending", "refId": "A" }]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "DLQ Messages",
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "targets": [{ "expr": "ohmysec_dlq_messages", "refId": "A" }]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "SLM Inference Latency (ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [{ "expr": "ohmysec_slm_latency_ms_last", "legendFormat": "Last SLM latency", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Circuit Breaker (5m) vs Limit",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [
+        { "expr": "ohmysec_circuit_breaker_5m", "legendFormat": "Used (5m)", "refId": "A" },
+        { "expr": "ohmysec_circuit_breaker_limit", "legendFormat": "Limit", "refId": "B" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Component Health (1=UP, 0=DOWN)",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 12 },
+      "targets": [{ "expr": "ohmysec_component_up", "legendFormat": "{{component}}", "refId": "A" }],
+      "fieldConfig": { "defaults": { "min": 0, "max": 1 }, "overrides": [] }
+    },
+    {
+      "id": 10,
+      "type": "bargauge",
+      "title": "Ledger Actions by Type",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 12 },
+      "targets": [{ "expr": "ohmysec_ledger_actions_total", "legendFormat": "{{action}}", "refId": "A" }]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Rules & Policies Inventory",
+      "gridPos": { "h": 6, "w": 12, "x": 0, "y": 19 },
+      "targets": [
+        { "expr": "ohmysec_route_policies_total", "legendFormat": "Route policies", "refId": "A" },
+        { "expr": "ohmysec_custom_rules_total", "legendFormat": "Custom rules", "refId": "B" },
+        { "expr": "ohmysec_allowlist_entries", "legendFormat": "Allowlist entries", "refId": "C" }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "SLM Warmup Fallbacks",
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 19 },
+      "targets": [{ "expr": "ohmysec_slm_warmup_fallbacks_total", "refId": "A" }]
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": ["oh-my-security", "mini-soc", "prometheus"],
+  "templating": { "list": [] },
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "oh-my-security Overview",
+  "uid": "oh-my-security-overview",
+  "version": 1
+}

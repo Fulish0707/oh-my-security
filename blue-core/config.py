@@ -125,6 +125,12 @@ class Settings:
         self.webhook_allow_private_cidrs: list[str] = [
             c.strip() for c in raw_webhook_allow.split(",") if c.strip()
         ]
+        # Phase 42: Observability & fail-open SIEM sink (CEF / JSONL)
+        self.siem_sink_url: str = os.getenv("SIEM_SINK_URL", "").strip()
+        raw_siem_fmt = os.getenv("SIEM_FORMAT", "jsonl").strip().lower()
+        self.siem_format: str = raw_siem_fmt if raw_siem_fmt in ("jsonl", "cef") else "jsonl"
+        self.siem_file_path: str = os.getenv("SIEM_FILE_PATH", "").strip()
+        self.telemetry_key: str = os.getenv("TELEMETRY_KEY", "soc:telemetry")
         # Phase 28: Deceptive Shadow-Sandbox (DECEIVE)
         self.enable_deception: bool = (
             os.getenv("ENABLE_DECEPTION", "true").strip().lower() in ("1", "true", "yes")

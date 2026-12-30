@@ -36,6 +36,8 @@ interface SettingsReportsPageProps {
     deceive_ttl_seconds?: number;
     auto_containment_max_per_5m?: number;
     digest_interval_hours?: number;
+    siem_sink_url?: string;
+    siem_format?: "jsonl" | "cef";
   }) => Promise<void>;
   onChangePassword: (
     currentPassword: string,
@@ -50,6 +52,10 @@ interface SettingsReportsPageProps {
   onRevokeApiToken: (tokenId: string) => Promise<void>;
   onCopy: (key: string, text: string) => Promise<void>;
   onTestWebhook: (overrideUrl?: string) => Promise<{ ok: boolean; detail: string }>;
+  onTestSiem: (
+    overrideUrl?: string,
+    overrideFormat?: "jsonl" | "cef"
+  ) => Promise<{ ok: boolean; detail: string }>;
   onSendDigest: (overrideUrl?: string) => Promise<{ ok: boolean; detail: string }>;
   onImportConfig: (payload: Record<string, unknown>) => Promise<{ ok: boolean; detail: string }>;
   onClearDlq: () => Promise<void>;
@@ -69,6 +75,7 @@ export function SettingsReportsPage({
   onRevokeApiToken,
   onCopy,
   onTestWebhook,
+  onTestSiem,
   onSendDigest,
   onImportConfig,
   onClearDlq,
@@ -76,6 +83,11 @@ export function SettingsReportsPage({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [importResult, setImportResult] = useState<{ ok: boolean; detail: string } | null>(null);
   const [webhookInput, setWebhookInput] = useState("");
+  const [siemUrlInput, setSiemUrlInput] = useState("");
+  const [siemFormatInput, setSiemFormatInput] = useState<"jsonl" | "cef">(
+    settings?.siem_format ?? "jsonl"
+  );
+  const [siemTestResult, setSiemTestResult] = useState<{ ok: boolean; detail: string } | null>(null);
   const [cooldownInput, setCooldownInput] = useState(
     String(settings?.webhook_cooldown_seconds ?? 300)
   );
@@ -110,6 +122,7 @@ export function SettingsReportsPage({
     setDecoyTtlInput(String(settings.deceive_ttl_seconds));
     setCbLimitInput(String(settings.auto_containment_max_per_5m));
     setDigestIntervalInput(String(settings.digest_interval_hours ?? 0));
+    if (settings.siem_format) setSiemFormatInput(settings.siem_format);
   }, [settings]);
 
   const handleSave = async (e: FormEvent) => {
@@ -118,12 +131,15 @@ export function SettingsReportsPage({
     try {
       await onSaveSettings({
         ...(webhookInput.trim() ? { webhook_url: webhookInput.trim() } : {}),
+        ...(siemUrlInput.trim() ? { siem_sink_url: siemUrlInput.trim() } : {}),
+        siem_format: siemFormatInput,
         webhook_cooldown_seconds: Number(cooldownInput) || 300,
         deceive_ttl_seconds: Number(decoyTtlInput) || 600,
         auto_containment_max_per_5m: Number(cbLimitInput) || 10,
         digest_interval_hours: Math.max(0, Math.min(168, Number(digestIntervalInput) || 0)),
       });
       setWebhookInput("");
+      setSiemUrlInput("");
     } finally {
       setBusy(false);
     }
@@ -319,6 +335,76 @@ export function SettingsReportsPage({
               {testResult.detail}
             </p>
           )}
+
+          <div className="space-y-3 border-t border-zinc-800 pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-medium text-white">SIEM forwarding &amp; Prometheus</h3>
+                <p className="mt-0.5 text-[11px] text-zinc-400">
+                  {settings?.siem_sink_url_configured
+                    ? `Active SIEM sink: ${settings.siem_sink_url_preview} (${(settings.siem_format ?? "jsonl").toUpperCase()})`
+                    : "SIEM HTTP sink disabled (air-gap default)"}
+                </p>
+              </div>
+              <code className="rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 font-mono text-[10px] text-zinc-400">
+                GET /metrics
+              </code>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+              <input
+                type="text"
+                value={siemUrlInput}
+                disabled={isReadOnly}
+                onChange={(e) => setSiemUrlInput(e.target.value)}
+                placeholder="https://siem.example.com/ingest"
+                aria-label="SIEM sink URL"
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-white placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none disabled:opacity-45 sm:col-span-7"
+              />
+              <select
+                value={siemFormatInput}
+                disabled={isReadOnly}
+                onChange={(e) => setSiemFormatInput(e.target.value as "jsonl" | "cef")}
+                aria-label="SIEM format"
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-2 font-mono text-xs text-white focus:border-zinc-600 focus:outline-none disabled:opacity-45 sm:col-span-2"
+              >
+                <option value="jsonl">JSONL</option>
+                <option value="cef">CEF</option>
+              </select>
+              <button
+                type="button"
+                disabled={busy || isReadOnly}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    setSiemTestResult(
+                      await onTestSiem(siemUrlInput.trim() || undefined, siemFormatInput)
+                    );
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 hover:text-white disabled:opacity-40 sm:col-span-3"
+              >
+                <Send className="h-3.5 w-3.5" />
+                Test SIEM
+              </button>
+            </div>
+            {siemTestResult && (
+              <p
+                className={`text-xs ${
+                  siemTestResult.ok ? "text-emerald-400" : "text-rose-400"
+                }`}
+              >
+                {siemTestResult.detail}
+              </p>
+            )}
+            <p className="text-[11px] text-zinc-500">
+              Scrape <code className="font-mono text-zinc-400">/metrics</code> with a{" "}
+              <code className="font-mono text-zinc-400">viewer</code> API token for Prometheus &amp;
+              Grafana (<code className="font-mono text-zinc-400">deploy/grafana-dashboard.json</code>).
+            </p>
+          </div>
         </form>
       </section>
 

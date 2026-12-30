@@ -1,12 +1,22 @@
 # Progress Log — oh-my-security
 
-Current version: **`v2.0.0`** (Phases 1–41) · **161/161** unit/integration tests · **6/6** Playwright browser E2E tests · Live GPU benchmark: **100%** recall, **0.00%** FPR, **0.244 ms** benign mean, **1,967.7 ms** escalated GPU mean, `0` DLQ.
+Current version: **`v2.1.0`** (Phases 1–42) · **165/165** unit/integration tests · **6/6** Playwright browser E2E tests · Live GPU benchmark: **100%** recall, **0.00%** FPR, **0.244 ms** benign mean, **1,967.7 ms** escalated GPU mean, `0` DLQ.
 
 For setup and deployment, see [README.md](README.md) and [docs/OPERATOR_QUICKSTART.md](docs/OPERATOR_QUICKSTART.md).
 
 ---
 
 ## Release History
+
+### v2.1.0 — Observability & SIEM Export Pack *(Phase 42)*
+- Added stdlib Prometheus `GET /metrics` (auth-gated, `viewer`-token friendly) exporting stream counts, noise cut ratio, active blocks/decoys/rules, circuit breaker, consumer-group lag (`XPENDING`), posture score, component health, ledger action counters, and SLM latency/warmup fallbacks.
+- Added fail-open CEF/JSONL SIEM sink (`blue-core/siem.py`) with SSRF-guarded/IP-pinned HTTP forwarding, 5s settings hot-reload, local rotating file sink (`SIEM_FILE_PATH`), `POST /api/settings/siem/test`, and UI controls in **Settings & Reports**.
+- Added `deploy/grafana-dashboard.json` (Grafana dashboard template for `ohmysec_*` metrics) and extended `/api/health/stack` with `consumer_pending` and `slm_last_latency_ms`.
+- Verified: **`165/165`** tests · live `/metrics` (`401` unauth / `200` auth).
+
+### v2.0.1 — Branding & Docs Consistency Pass
+- Aligned `CHANGELOG.md`, `docs/OPERATOR_QUICKSTART.md`, and Console UI copy (`index.html`, `LoginScreen.tsx`, `App.tsx`) to `oh-my-security` while preserving all backward-compatible internal identifiers (`aegis_session`, `aegis_ak_*`, `aegis-admin`, `AEGIS_DOMAIN`, container UID/tags).
+- Verified: **`161/161`** tests · **`6/6`** E2E (with title & heading assertions) · `GET http://localhost:3000/` `200 OK` (`<title>oh-my-security — Security Console</title>`).
 
 ### v2.0.0 — Rate Limits, Custom Rules & Release Packaging *(Phase 41)*
 - Added fail-open per-route rate limiting in `guard-proxy` (`429` + `Retry-After`) using an atomic Redis Lua script with self-healing TTL.

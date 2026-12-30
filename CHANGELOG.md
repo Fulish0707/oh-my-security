@@ -1,6 +1,25 @@
 # Changelog
 
-All notable milestones for **AEGIS — Air-Gapped Autonomous Local AI Safeguard (Mini-SOC)**.
+All notable milestones for **oh-my-security** — a self-hosted, air-gapped API security proxy and local AI analyzer.
+
+## [2.1.0] — Observability & SIEM Export Pack (Phase 42)
+
+### Added
+- **Prometheus `/metrics` Endpoint (`blue-core/metrics_exporter.py`, `api.py`, `nginx.conf.template`):**
+  - Stdlib-only Prometheus v0.0.4 text exposition endpoint behind `require_read_auth` (works with `viewer` scoped API tokens).
+  - Exports `ohmysec_logs_total`, `ohmysec_noise_cut_ratio`, `ohmysec_blocked_ips_active`, `ohmysec_deceptions_active`, `ohmysec_route_policies_total`, `ohmysec_custom_rules_total`, `ohmysec_circuit_breaker_5m`/`_limit`, `ohmysec_consumer_group_pending`, `ohmysec_posture_score`, `ohmysec_component_up`, `ohmysec_autopilot_mode`, `ohmysec_ledger_actions_total`, `ohmysec_slm_latency_ms_last`, and `ohmysec_slm_warmup_fallbacks_total`.
+- **Fail-Open CEF / JSONL SIEM Sink (`blue-core/siem.py`, `worker.py`, `api.py`):**
+  - Optional SSRF-guarded & IP-pinned HTTP forwarding (`SIEM_SINK_URL`, `SIEM_FORMAT=jsonl|cef`, 5s hot-reload) plus optional local rotating file sink (`SIEM_FILE_PATH`, 5 MB × 3).
+  - Added SIEM URL/format fields, `POST /api/settings/siem/test`, and Prometheus scrape hint in **Settings & Reports**.
+- **Stack Telemetry & Grafana Dashboard (`deploy/grafana-dashboard.json`):**
+  - Extended `GET /api/health/stack` with `consumer_pending` (`XPENDING`) and `slm_last_latency_ms`.
+  - Added an importable Grafana v10+ dashboard template referencing `ohmysec_*` metrics.
+
+## [2.0.1] — Branding & Docs Consistency Pass
+
+### Changed
+- Aligned user-facing documentation (`CHANGELOG.md`, `docs/OPERATOR_QUICKSTART.md`) and Console UI copy (`soc-dashboard/index.html`, `LoginScreen.tsx`, `App.tsx`) to `oh-my-security` while preserving all backward-compatible internal identifiers (`aegis_session`, `aegis_ak_*`, `aegis-admin`, `AEGIS_DOMAIN`, container UID/tags, and export filenames).
+- Hardened mobile header wordmark truncation (`min-w-0` / `shrink-0` / `truncate`) so `oh-my-security` stays single-line without squishing icons on narrow (`320px`) viewports, and added Playwright E2E assertions for title, login heading, desktop sidebar, and narrow mobile header.
 
 ## [2.0.0] — Commercial v2.0 Release (Phase 41)
 
@@ -38,7 +57,7 @@ All notable milestones for **AEGIS — Air-Gapped Autonomous Local AI Safeguard 
 - Production TLS reverse-proxy bundle (`docker-compose.prod.yml`, `deploy/Caddyfile`, `.env.example`) and offline air-gap bundle scripts (`scripts/airgap_bundle.sh`, `scripts/airgap_bundle.ps1`).
 - Hardened Nginx headers (CSP, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy`), ReDoS-safe regexes, SSRF-pinned webhook client, Redis ACL password support, and IPv4-mapped IPv6 canonicalization.
 
-## [1.6.0] — AEGIS Console v2 Redesign (Phase 33–34)
+## [1.6.0] — Console v2 Redesign (Phase 33–34)
 
 ### Added
 - Universal minimalist security console (`#09090b` / `#111114`), 4-page navigation (`Overview`, `Logs`, `Access Control`, `Settings & Reports`), slide-over `EventDrawer` with plain-English Decision Advisor, CIDR blocklist/allowlist, Access Simulator, and Config Backup/Restore (`v1.4`).

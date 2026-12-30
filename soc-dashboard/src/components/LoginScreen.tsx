@@ -46,7 +46,7 @@ export function LoginScreen({ onSuccess }: LoginScreenProps) {
             <Shield className="h-4.5 w-4.5 text-zinc-100" />
           </div>
           <div>
-            <h1 className="text-sm font-semibold tracking-tight text-white">AEGIS</h1>
+            <h1 className="text-sm font-semibold tracking-tight text-white">oh-my-security</h1>
             <p className="text-xs text-zinc-400">Local AI Security Console</p>
           </div>
         </div>
