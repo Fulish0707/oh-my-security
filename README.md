@@ -81,7 +81,7 @@ docker compose --profile llm up -d --build
 
 ### 테스트 · 벤치마크 · 자체 침투 테스트 실행 (100% Docker)
 ```bash
-# 단위/통합 테스트 (146건)
+# 단위/통합 테스트 (158건)
 docker compose --profile test run --rm --build test-runner
 
 # 헤드리스 브라우저 E2E UI 테스트 (Playwright Chromium, 6/6, Zero-CDN 검증)
@@ -164,7 +164,8 @@ docker compose --profile benchmark run --rm benchmark \
 - `target-api`·`blue-core`·`blue-core-api` 전역 IPv4-mapped IPv6(`::ffff:...`) 정규화, 출력 HTML/제어문자 제거 및 MITRE ID 화이트리스트(`LLM05`)
 - 전체 검증: Docker 테스트 **`116/116` (`5.33s`)**, 100라운드 **`100/100`**, Breaker R1 **`14/14`**, R2 **`10/10`**, R3 **`7/7`**, R4 **`8/8`**, Phase 19 **`5/5`**, Red-Team 감사 **`0/6`**
 
-### Commercial v1.8 & Console v2 (Phase 29–38)
+### Commercial v2.0 & Console v2 (Phase 29–41)
+- **Per-Route Rate-Limit, Custom Rule Engine & Hardening Checklist (Phase 41):** 라우트별 요청 한도(`rate_limit_rpm` `1..10000`, `FailOpenRouteRateLimiter` `HTTP 429` + `Retry-After`, 내부/허용 IP 및 `/guard/health` 면제) + 선형 $O(N)$ `FailOpenCustomRuleStore`(`User-Agent`/`Header`/`Method`/`Path` × `contains`/`exact`/`prefix` → `allow`/`block`/`decoy`, 정규식 미사용으로 ReDoS 원천 차단, `GET/POST /api/rules`, `DELETE /api/rules/{id}`), `method`/`user_agent`/`headers` 지원 Access Simulator, v2.0 Config Backup/Restore(v1.4 하위 호환), Overview **Hardening checklist** (`X / 4 complete`), `CHANGELOG.md` 및 `docs/OPERATOR_QUICKSTART.md` 제공(**`161/161` Docker 테스트 + `6/6` Playwright E2E 통과**)
 - **Scoped API Keys & Server-Side Session Revocation (Phase 38):** 명명 스코프드 API 토큰(`admin`/`viewer`, 선택 만료일 `1..365일`, SHA-256 해시 저장·별도 `last_used_at` 해시로 동시 폐기 부활 차단, 1회성 공개, 즉시 폐기, `GET/POST/DELETE /api/auth/tokens`) + Redis 기반 `jti`(로그아웃 시 Origin CSRF 검증 + TTL 폐기) 및 `session_epoch`(비밀번호 교체·`POST /api/auth/revoke-all` 시 전체 세션 및 활성 `/ws/events` 스트림 즉시 무효화), Console v2 **Settings & Reports** UI 통합(**`146/146` Docker 테스트 통과**)
 - **Production Container Hardening, Redis Auth & Live E2E (Phase 37):** `blue-core`·`guard-proxy`·`target-api` 전용 비루트 사용자(`aegis` `10001:10001`), 전 서비스 `no-new-privileges:true`, `docker-compose.prod.yml` Redis `--requirepass ${REDIS_PASSWORD}` 인증 및 `PONG` 헬스체크, `PUT /api/settings` 비동기 DNS SSRF 검증(`resolve_and_validate_webhook_ips`), `scripts/live_e2e_smoke.py` 라이브 WebSocket-over-Nginx 7종 스모크 테스트
 - **ReDoS, Prompt Isolation & IP-Pinned Webhook Transport (Phase 36):** O(N²) ReDoS 3건 제거, NFKD/루프/서로게이트 상한, 제로폭·특수토큰·구분자 위조 방어 및 `maxLength`/`max_tokens=256` 트렁케이션 진단, DNS 리바인딩 차단 `PinnedWebhookTransport`(SNI/`Host` 보존)
@@ -236,7 +237,9 @@ oh-my-security/
 ├── PROGRESS.md
 ├── scripts/
 │   ├── download_model.py           # Foundation-Sec-8B-Instruct GGUF 다운로더
-│   └── live_e2e_smoke.py           # 라이브 Nginx+FastAPI+WebSocket 6종 E2E 스모크 테스트
+│   ├── live_e2e_smoke.py           # 라이브 Nginx+FastAPI+WebSocket 7종 E2E 스모크 테스트
+│   ├── airgap_bundle.sh            # 폐쇄망 오프라인 이미지 번들 export/load + SHA-256 검증 (Bash)
+│   └── airgap_bundle.ps1           # 폐쇄망 오프라인 이미지 번들 export/load + SHA-256 검증 (PS 5.1)
 ├── guard-proxy/                    # 드롭인 Fail-Open 리버스 프록시 사이드카 (:8088 -> UPSTREAM_URL)
 │   ├── guard_app.py                # catch-all 프록시 + 블록/타핏/기만 샌드박스/카나리 단락
 │   ├── guard_middleware.py         # Fail-Open Redis 차단/기만/타핏/비동기 로그 전송 & 마스킹
@@ -262,7 +265,7 @@ oh-my-security/
 │   ├── eval.py                     # 660건 AgentDojo-aligned 정량 벤치마크 (offline / live)
 │   ├── adaptive_soc_eval.py        # Closed-Loop 적응형 공격/자동 차단 평가
 │   └── redteam_audit.py            # RT-01 ~ RT-06 자체 침투 테스트
-└── tests/                          # Docker 기반 단위/통합/회귀 테스트 (146건) + Playwright 브라우저 E2E (tests/e2e/, 6건)
+└── tests/                          # Docker 기반 단위/통합/회귀 테스트 (161건) + Playwright 브라우저 E2E (tests/e2e/, 6건)
 ```
 
 ---

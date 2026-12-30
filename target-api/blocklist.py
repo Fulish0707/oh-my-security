@@ -4,6 +4,8 @@ import ipaddress
 import json
 import logging
 import time
+from typing import Any
+from urllib.parse import urlsplit
 
 import redis.asyncio as redis
 
@@ -30,8 +32,10 @@ class FailOpenBlocklist:
         blocklist_key: str = "soc:blocklist",
         enabled: bool = True,
         lookup_timeout: float = 0.15,
+        redis_password: str | None = None,
     ) -> None:
         self.redis_url = redis_url
+        self.redis_password = redis_password
         self.blocklist_key = blocklist_key
         self.enabled = enabled
         self.lookup_timeout = lookup_timeout
@@ -42,13 +46,15 @@ class FailOpenBlocklist:
         if not self.enabled:
             return
         try:
-            self._client = redis.from_url(
-                self.redis_url,
-                decode_responses=True,
-                socket_connect_timeout=0.1,
-                socket_timeout=0.1,
-                retry_on_timeout=False,
-            )
+            kwargs: dict[str, Any] = {
+                "decode_responses": True,
+                "socket_connect_timeout": 0.1,
+                "socket_timeout": 0.1,
+                "retry_on_timeout": False,
+            }
+            if self.redis_password and urlsplit(self.redis_url).password is None:
+                kwargs["password"] = self.redis_password
+            self._client = redis.from_url(self.redis_url, **kwargs)
         except Exception as exc:  # pragma: no cover - defensive init
             self._warn_rate_limited(f"Blocklist Redis init failed (fail-open): {exc}")
             self._client = None

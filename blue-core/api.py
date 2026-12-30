@@ -28,7 +28,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import redis.asyncio as redis
 
 from advisor import classify_harm_level, classify_plain_english
@@ -43,7 +43,7 @@ from auth import (
     verify_password,
     verify_session_token,
 )
-from config import settings
+from config import redis_from_url_kwargs, settings
 from ledger import IncidentLedger
 from models import RawLogEvent, SLMVerdict
 from tier1_filter import CANARY_ENDPOINTS, Tier1Filter
@@ -57,6 +57,11 @@ from validator import PolicyValidator, format_firewall_rules, unwrap_ip_network
 
 VALID_AUTOPILOT_MODES = frozenset({"observe", "guarded_auto", "strict_auto"})
 VALID_ROUTE_MODES = frozenset({"strict", "standard", "observe", "bypass"})
+VALID_RULE_FIELDS = frozenset({"user_agent", "header", "method", "path"})
+VALID_RULE_MATCH_TYPES = frozenset({"contains", "exact", "prefix"})
+VALID_RULE_ACTIONS = frozenset({"allow", "block", "decoy"})
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+_CUSTOM_RULE_ID_RE = re.compile(r"^cr_[A-Za-z0-9_-]{1,29}$")
 _login_limiter = LoginRateLimiter(max_attempts=5, window_seconds=300.0, max_keys=4096)
 _ENCODED_SMUGGLE_RE = re.compile(r"(?:%2f|%5c|%00|\\|\x00)", re.IGNORECASE)
 _ENCODED_DOTDOT_RE = re.compile(r"^(?:\.|%2e)(?:\.|%2e)$", re.IGNORECASE)
@@ -64,6 +69,8 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _MAX_IMPORT_POLICIES = 200
 _MAX_IMPORT_CANARIES = 200
 _MAX_IMPORT_IPS = 500
+_MAX_CUSTOM_RULES = 200
+_MAX_IMPORT_CUSTOM_RULES = 200
 _MAX_API_TOKENS = 100
 
 logging.basicConfig(
@@ -116,6 +123,19 @@ class RoutePolicyRequest(BaseModel):
     path_prefix: str
     mode: Literal["strict", "standard", "observe", "bypass"] = "standard"
     note: str = ""
+    rate_limit_rpm: int | None = None
+    rate_limit_burst: int | None = None
+
+
+class CustomRuleRequest(BaseModel):
+    name: str
+    field: Literal["user_agent", "header", "method", "path"]
+    header_name: str = ""
+    match_type: Literal["contains", "exact", "prefix"] = "contains"
+    pattern: str
+    action: Literal["allow", "block", "decoy"] = "block"
+    enabled: bool = True
+    note: str = ""
 
 
 class RuntimeSettingsRequest(BaseModel):
@@ -137,6 +157,9 @@ class CanaryPathRequest(BaseModel):
 class AccessSimulateRequest(BaseModel):
     client_ip: str
     path: str = "/api/v1/customers"
+    method: str = "GET"
+    user_agent: str = ""
+    headers: dict[str, str] = Field(default_factory=dict)
 
 
 def _canonicalize_ip(raw_ip: str) -> str:
@@ -760,7 +783,14 @@ async def fetch_blocklist(client: redis.Redis) -> list[dict[str, Any]]:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if getattr(app.state, "redis", None) is None:
-        client = redis.from_url(settings.redis_url, decode_responses=True)
+        client = redis.from_url(
+            settings.redis_url,
+            **redis_from_url_kwargs(
+                settings.redis_url,
+                settings.redis_password,
+                decode_responses=True,
+            ),
+        )
         app.state.redis = client
         owns_redis = True
     else:
@@ -1524,6 +1554,165 @@ async def get_policies() -> dict[str, Any]:
     return {"items": items, "count": len(items)}
 
 
+def _parse_optional_rate_limit(raw: Any, field_name: str) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise HTTPException(status_code=400, detail=f"{field_name} must be an integer between 1 and 10000")
+    try:
+        val = int(raw)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=400, detail=f"{field_name} must be an integer between 1 and 10000"
+        ) from exc
+    if val < 1 or val > 10000:
+        raise HTTPException(status_code=400, detail=f"{field_name} must be between 1 and 10000")
+    return val
+
+
+def _validate_and_normalize_rule(
+    *,
+    name: str,
+    field: str,
+    header_name: str,
+    match_type: str,
+    pattern: str,
+    action: str,
+    enabled: bool,
+    note: str,
+) -> dict[str, Any]:
+    clean_name = (name or "").strip()[:80]
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Rule name is required")
+    clean_field = (field or "").strip().lower()
+    if clean_field not in VALID_RULE_FIELDS:
+        raise HTTPException(status_code=400, detail="Invalid rule field")
+    clean_match = (match_type or "").strip().lower()
+    if clean_match not in VALID_RULE_MATCH_TYPES:
+        raise HTTPException(status_code=400, detail="Invalid match_type")
+    clean_action = (action or "").strip().lower()
+    if clean_action not in VALID_RULE_ACTIONS:
+        raise HTTPException(status_code=400, detail="Invalid rule action")
+    clean_pattern = (pattern or "").strip()[:256]
+    if not clean_pattern:
+        raise HTTPException(status_code=400, detail="Rule pattern cannot be empty")
+    clean_header = ""
+    if clean_field == "header":
+        clean_header = (header_name or "").strip().lower()
+        if not clean_header or not _HEADER_NAME_RE.fullmatch(clean_header):
+            raise HTTPException(
+                status_code=400,
+                detail="header_name must be a valid HTTP header token (letters, digits, hyphens)",
+            )
+    elif clean_field == "method":
+        clean_pattern = clean_pattern.upper()
+        if not clean_pattern.isalpha() or len(clean_pattern) > 16:
+            raise HTTPException(status_code=400, detail="Invalid HTTP method pattern")
+    elif clean_field == "path" and clean_match in ("exact", "prefix") and clean_pattern.startswith("/"):
+        norm = _normalize_route_path(clean_pattern)
+        if norm is None:
+            raise HTTPException(status_code=400, detail="Invalid path pattern")
+        clean_pattern = norm
+    return {
+        "name": clean_name,
+        "field": clean_field,
+        "header_name": clean_header,
+        "match_type": clean_match,
+        "pattern": clean_pattern,
+        "action": clean_action,
+        "enabled": bool(enabled),
+        "note": (note or "").strip()[:200],
+    }
+
+
+async def _load_custom_rules(client: Any) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    hgetall_fn = getattr(client, "hgetall", None)
+    if callable(hgetall_fn):
+        raw_map = await hgetall_fn(settings.custom_rules_key)
+        for rule_id, raw_val in (raw_map or {}).items():
+            try:
+                parsed = json.loads(raw_val)
+                if isinstance(parsed, dict):
+                    parsed.setdefault("id", str(rule_id))
+                    items.append(parsed)
+            except (ValueError, TypeError):
+                continue
+    items.sort(
+        key=lambda r: (
+            int(r["order"])
+            if isinstance(r.get("order"), int) and not isinstance(r.get("order"), bool)
+            else 0,
+            str(r.get("created_at", "")),
+            str(r.get("id", "")),
+        )
+    )
+    return items
+
+
+def _evaluate_custom_rules_sim(
+    rules: list[dict[str, Any]],
+    *,
+    method: str,
+    path: str,
+    user_agent: str,
+    headers: dict[str, str],
+) -> dict[str, Any] | None:
+    """Linear O(N) custom rule evaluation (no regex) matching guard-proxy semantics."""
+    if not rules:
+        return None
+    lower_headers: dict[str, str] = {}
+    for k, v in (headers or {}).items():
+        lower_headers[str(k).strip().lower()] = str(v)
+    if user_agent:
+        lower_headers["user-agent"] = user_agent
+    method_lower = (method or "GET").strip().lower()
+    norm_path = _normalize_route_path(path) or "/"
+
+    for rule in rules:
+        if not isinstance(rule, dict) or not rule.get("enabled", True):
+            continue
+        field = str(rule.get("field", "")).strip().lower()
+        match_type = str(rule.get("match_type", "contains")).strip().lower()
+        pattern = str(rule.get("pattern", ""))
+        action = str(rule.get("action", "")).strip().lower()
+        if (
+            not pattern
+            or field not in VALID_RULE_FIELDS
+            or match_type not in VALID_RULE_MATCH_TYPES
+            or action not in VALID_RULE_ACTIONS
+        ):
+            continue
+        if field == "user_agent":
+            candidate = lower_headers.get("user-agent", "").lower()
+            pat = pattern.lower()
+        elif field == "header":
+            hdr_name = str(rule.get("header_name", "")).strip().lower()
+            if not hdr_name:
+                continue
+            candidate = lower_headers.get(hdr_name, "").lower()
+            pat = pattern.lower()
+        elif field == "method":
+            candidate = method_lower
+            pat = pattern.strip().lower()
+        else:
+            candidate = norm_path
+            if match_type in ("exact", "prefix") and pattern.startswith("/"):
+                pat = _normalize_route_path(pattern) or pattern
+            else:
+                pat = pattern
+
+        if match_type == "exact":
+            matched = candidate == pat
+        elif match_type == "prefix":
+            matched = candidate.startswith(pat)
+        else:
+            matched = pat in candidate
+        if matched:
+            return rule
+    return None
+
+
 @app.post("/api/policies")
 async def upsert_policy(
     payload: RoutePolicyRequest,
@@ -1536,14 +1725,19 @@ async def upsert_policy(
         raise HTTPException(status_code=400, detail="Invalid route policy mode")
     if prefix == "/" and payload.mode == "bypass":
         raise HTTPException(status_code=400, detail="Cannot set bypass mode on root path '/'")
-    entry = {
+    rpm = _parse_optional_rate_limit(payload.rate_limit_rpm, "rate_limit_rpm")
+    burst = _parse_optional_rate_limit(payload.rate_limit_burst, "rate_limit_burst")
+    entry: dict[str, Any] = {
         "path_prefix": prefix,
         "mode": payload.mode,
         "note": payload.note.strip()[:200],
+        "rate_limit_rpm": rpm,
+        "rate_limit_burst": burst,
         "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
     client = _get_redis(app)
     await client.hset(settings.route_policies_key, prefix, json.dumps(entry, ensure_ascii=False))
+    rl_note = f" rpm={rpm}" if rpm is not None else ""
     _get_ledger(app).record(
         {
             "request_id": "",
@@ -1554,7 +1748,7 @@ async def upsert_policy(
             "risk_score": 0,
             "mitre_attack_id": "",
             "attack_type": "Route Policy",
-            "reason": f"{prefix} -> {payload.mode} (by={operator})",
+            "reason": f"{prefix} -> {payload.mode}{rl_note} (by={operator})",
             "autopilot_mode": await _fetch_autopilot_mode(client),
         }
     )
@@ -1587,6 +1781,109 @@ async def delete_policy(
         }
     )
     return {"status": "deleted", "path_prefix": prefix}
+
+
+@app.get("/api/rules", dependencies=[Depends(require_read_auth)])
+async def get_custom_rules() -> dict[str, Any]:
+    client = _get_redis(app)
+    items = await _load_custom_rules(client)
+    return {"items": items, "count": len(items)}
+
+
+@app.post("/api/rules")
+async def create_custom_rule(
+    payload: CustomRuleRequest,
+    operator: str = Depends(require_api_key),
+) -> dict[str, Any]:
+    client = _get_redis(app)
+    existing = await _load_custom_rules(client)
+    if len(existing) >= _MAX_CUSTOM_RULES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Maximum custom rules limit reached ({_MAX_CUSTOM_RULES})",
+        )
+    normalized = _validate_and_normalize_rule(
+        name=payload.name,
+        field=payload.field,
+        header_name=payload.header_name,
+        match_type=payload.match_type,
+        pattern=payload.pattern,
+        action=payload.action,
+        enabled=payload.enabled,
+        note=payload.note,
+    )
+    rule_id = f"cr_{secrets.token_hex(6)}"
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    next_order = (
+        max(
+            (
+                int(r["order"])
+                if isinstance(r.get("order"), int) and not isinstance(r.get("order"), bool)
+                else 0
+                for r in existing
+            ),
+            default=0,
+        )
+        + 1
+        if existing
+        else 1
+    )
+    record: dict[str, Any] = {
+        "id": rule_id,
+        "order": next_order,
+        **normalized,
+        "created_at": now_iso,
+        "created_by": operator,
+    }
+    await client.hset(settings.custom_rules_key, rule_id, json.dumps(record, ensure_ascii=False))
+    _get_ledger(app).record(
+        {
+            "request_id": "",
+            "client_ip": "system",
+            "action": "CUSTOM_RULE_CREATED",
+            "ttl_seconds": 0,
+            "offense_count": 0,
+            "risk_score": 0,
+            "mitre_attack_id": "",
+            "attack_type": "Custom Rule",
+            "reason": (
+                f"{rule_id} '{record['name']}' ({record['field']} {record['match_type']} "
+                f"-> {record['action']}) (by={operator})"
+            ),
+            "autopilot_mode": await _fetch_autopilot_mode(client),
+        }
+    )
+    return record
+
+
+@app.delete("/api/rules/{rule_id}")
+async def delete_custom_rule(
+    rule_id: str,
+    operator: str = Depends(require_api_key),
+) -> dict[str, str]:
+    clean_id = rule_id.strip()
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Invalid rule_id")
+    client = _get_redis(app)
+    existing = await client.hget(settings.custom_rules_key, clean_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Custom rule not found")
+    await client.hdel(settings.custom_rules_key, clean_id)
+    _get_ledger(app).record(
+        {
+            "request_id": "",
+            "client_ip": "system",
+            "action": "CUSTOM_RULE_DELETED",
+            "ttl_seconds": 0,
+            "offense_count": 0,
+            "risk_score": 0,
+            "mitre_attack_id": "",
+            "attack_type": "Custom Rule",
+            "reason": f"Deleted {clean_id} (by={operator})",
+            "autopilot_mode": await _fetch_autopilot_mode(client),
+        }
+    )
+    return {"status": "deleted", "id": clean_id}
 
 
 @app.get("/api/settings", dependencies=[Depends(require_read_auth)])
@@ -2252,7 +2549,7 @@ async def send_executive_digest(
 
 @app.post("/api/access/simulate", dependencies=[Depends(require_read_auth)])
 async def simulate_access(payload: AccessSimulateRequest) -> dict[str, Any]:
-    """Evaluate live access precedence for a hypothetical (client_ip, path) pair."""
+    """Evaluate live access precedence for a hypothetical (client_ip, path, method, UA, headers) tuple."""
     try:
         ip_str = _canonicalize_ip(payload.client_ip)
     except ValueError as exc:
@@ -2265,6 +2562,10 @@ async def simulate_access(payload: AccessSimulateRequest) -> dict[str, Any]:
     if path is None:
         raise HTTPException(status_code=400, detail="Invalid path format")
 
+    method = (payload.method or "GET").strip().upper() or "GET"
+    user_agent = (payload.user_agent or "").strip()
+    extra_headers = dict(payload.headers or {})
+
     client = _get_redis(app)
     autopilot_mode = await _fetch_autopilot_mode(client)
     validator = _get_validator()
@@ -2273,6 +2574,7 @@ async def simulate_access(payload: AccessSimulateRequest) -> dict[str, Any]:
     # Longest-prefix route policy lookup (segment-boundary safe)
     route_mode = "standard"
     best_prefix = ""
+    route_rpm: int | None = None
     hgetall_fn = getattr(client, "hgetall", None)
     if callable(hgetall_fn):
         raw_policies = await hgetall_fn(settings.route_policies_key)
@@ -2285,20 +2587,36 @@ async def simulate_access(payload: AccessSimulateRequest) -> dict[str, Any]:
                 try:
                     parsed = json.loads(val)
                     route_mode = str(parsed.get("mode", "standard"))
+                    raw_rpm = parsed.get("rate_limit_rpm")
+                    route_rpm = (
+                        int(raw_rpm)
+                        if (raw_rpm is not None and not isinstance(raw_rpm, bool) and 1 <= int(raw_rpm) <= 10000)
+                        else None
+                    )
                 except (ValueError, TypeError):
                     route_mode = "standard"
+                    route_rpm = None
 
-    # 1. Whitelisted / Internal
-    if validator.is_whitelisted(ip_str):
+    def _result(decision: str, matched_rule: str, explanation: str) -> dict[str, Any]:
         return {
             "client_ip": ip_str,
             "path": path,
-            "decision": "ALLOW",
-            "matched_rule": "WHITELIST_INTERNAL",
+            "method": method,
+            "decision": decision,
+            "matched_rule": matched_rule,
             "route_mode": route_mode,
+            "rate_limit_rpm": route_rpm,
             "autopilot_mode": autopilot_mode,
-            "explanation": "IP matches configured internal whitelist CIDRs and cannot be blocked.",
+            "explanation": explanation,
         }
+
+    # 1. Whitelisted / Internal
+    if validator.is_whitelisted(ip_str):
+        return _result(
+            "ALLOW",
+            "WHITELIST_INTERNAL",
+            "IP matches configured internal whitelist CIDRs and cannot be blocked.",
+        )
 
     # 2. Dynamic Allowlist (exact or CIDR)
     smembers_fn = getattr(client, "smembers", None)
@@ -2307,42 +2625,64 @@ async def simulate_access(payload: AccessSimulateRequest) -> dict[str, Any]:
         for member in allow_members:
             text = str(member).strip()
             if text == ip_str:
-                return {
-                    "client_ip": ip_str,
-                    "path": path,
-                    "decision": "ALLOW",
-                    "matched_rule": f"DYNAMIC_ALLOWLIST:{text}",
-                    "route_mode": route_mode,
-                    "autopilot_mode": autopilot_mode,
-                    "explanation": f"IP matches dynamic allowlist entry {text}.",
-                }
+                return _result(
+                    "ALLOW",
+                    f"DYNAMIC_ALLOWLIST:{text}",
+                    f"IP matches dynamic allowlist entry {text}.",
+                )
             if "/" in text:
                 try:
                     net = unwrap_ip_network(text)
                     if addr.version == net.version and addr in net:
-                        return {
-                            "client_ip": ip_str,
-                            "path": path,
-                            "decision": "ALLOW",
-                            "matched_rule": f"DYNAMIC_ALLOWLIST:{text}",
-                            "route_mode": route_mode,
-                            "autopilot_mode": autopilot_mode,
-                            "explanation": f"IP falls inside allowlisted subnet {text}.",
-                        }
+                        return _result(
+                            "ALLOW",
+                            f"DYNAMIC_ALLOWLIST:{text}",
+                            f"IP falls inside allowlisted subnet {text}.",
+                        )
                 except ValueError:
                     continue
 
     # 3. Route Policy bypass
     if route_mode == "bypass" and best_prefix:
-        return {
-            "client_ip": ip_str,
-            "path": path,
-            "decision": "BYPASS",
-            "matched_rule": f"ROUTE_POLICY:{best_prefix}",
-            "route_mode": route_mode,
-            "autopilot_mode": autopilot_mode,
-            "explanation": f"Route matches bypass policy '{best_prefix}' (skips guard-proxy inspection).",
-        }
+        return _result(
+            "BYPASS",
+            f"ROUTE_POLICY:{best_prefix}",
+            f"Route matches bypass policy '{best_prefix}' (skips guard-proxy inspection).",
+        )
+
+    # 3.5 Custom Header / User-Agent / Method / Path Rules (when enforcing)
+    if route_mode in ("standard", "strict"):
+        custom_rules = await _load_custom_rules(client)
+        matched_custom = _evaluate_custom_rules_sim(
+            custom_rules,
+            method=method,
+            path=path,
+            user_agent=user_agent,
+            headers=extra_headers,
+        )
+        if matched_custom is not None:
+            r_id = str(matched_custom.get("id", ""))
+            r_name = str(matched_custom.get("name", ""))
+            r_action = str(matched_custom.get("action", "")).lower()
+            r_tag = f"CUSTOM_RULE:{r_id}:{r_name}" if r_name else f"CUSTOM_RULE:{r_id}"
+            if r_action == "allow":
+                return _result(
+                    "CUSTOM_RULE_ALLOW",
+                    r_tag,
+                    f"Matched custom allow rule '{r_name}' ({matched_custom.get('field')} {matched_custom.get('match_type')}); short-circuits blocklist, decoy, and rate limit.",
+                )
+            if r_action == "block":
+                return _result(
+                    "CUSTOM_RULE_BLOCK_403",
+                    r_tag,
+                    f"Matched custom block rule '{r_name}' ({matched_custom.get('field')} {matched_custom.get('match_type')}); returns HTTP 403.",
+                )
+            if r_action == "decoy":
+                return _result(
+                    "CUSTOM_RULE_DECOY",
+                    r_tag,
+                    f"Matched custom decoy rule '{r_name}' ({matched_custom.get('field')} {matched_custom.get('match_type')}); routes to synthetic honey-token sandbox.",
+                )
 
     # 4. Active Blocklist (exact or CIDR) — matches guard-proxy precedence (before Decoy & Canary)
     active_blocks = await fetch_blocklist(client)
@@ -2351,28 +2691,20 @@ async def simulate_access(payload: AccessSimulateRequest) -> dict[str, Any]:
         if not target:
             continue
         if target == ip_str:
-            return {
-                "client_ip": ip_str,
-                "path": path,
-                "decision": "BLOCK_403",
-                "matched_rule": f"BLOCKLIST:{target}",
-                "route_mode": route_mode,
-                "autopilot_mode": autopilot_mode,
-                "explanation": f"IP is actively blocked (HTTP 403) by blocklist entry {target}.",
-            }
+            return _result(
+                "BLOCK_403",
+                f"BLOCKLIST:{target}",
+                f"IP is actively blocked (HTTP 403) by blocklist entry {target}.",
+            )
         if "/" in target:
             try:
                 net = unwrap_ip_network(target)
                 if addr.version == net.version and addr in net:
-                    return {
-                        "client_ip": ip_str,
-                        "path": path,
-                        "decision": "BLOCK_403",
-                        "matched_rule": f"BLOCKLIST:{target}",
-                        "route_mode": route_mode,
-                        "autopilot_mode": autopilot_mode,
-                        "explanation": f"IP falls inside blocked subnet {target} (HTTP 403).",
-                    }
+                    return _result(
+                        "BLOCK_403",
+                        f"BLOCKLIST:{target}",
+                        f"IP falls inside blocked subnet {target} (HTTP 403).",
+                    )
             except ValueError:
                 continue
 
@@ -2393,15 +2725,11 @@ async def simulate_access(payload: AccessSimulateRequest) -> dict[str, Any]:
                     is_active = now_dt < exp_dt
                 if is_active:
                     htk = str(parsed_d.get("honey_token", ""))
-                    return {
-                        "client_ip": ip_str,
-                        "path": path,
-                        "decision": "DECOY",
-                        "matched_rule": f"DECOY_SANDBOX:{htk}",
-                        "route_mode": route_mode,
-                        "autopilot_mode": autopilot_mode,
-                        "explanation": "IP is trapped in the synthetic honey-token decoy sandbox.",
-                    }
+                    return _result(
+                        "DECOY",
+                        f"DECOY_SANDBOX:{htk}",
+                        "IP is trapped in the synthetic honey-token decoy sandbox.",
+                    )
             except (ValueError, TypeError):
                 pass
 
@@ -2414,29 +2742,26 @@ async def simulate_access(payload: AccessSimulateRequest) -> dict[str, Any]:
                 custom_canaries.add(norm_c.lower())
     builtin_canaries = {c.rstrip("/").lower() for c in CANARY_ENDPOINTS}
     if path.lower() in builtin_canaries or path.lower() in custom_canaries:
-        return {
-            "client_ip": ip_str,
-            "path": path,
-            "decision": "CANARY",
-            "matched_rule": f"CANARY_TRAP:{path}",
-            "route_mode": route_mode,
-            "autopilot_mode": autopilot_mode,
-            "explanation": f"Path '{path}' is an active canary honeytrap; access triggers tarpit & alert.",
-        }
+        return _result(
+            "CANARY",
+            f"CANARY_TRAP:{path}",
+            f"Path '{path}' is an active canary honeytrap; access triggers tarpit & alert.",
+        )
 
     # 7. Default Protected
-    return {
-        "client_ip": ip_str,
-        "path": path,
-        "decision": "PROTECTED",
-        "matched_rule": "DEFAULT_GUARD",
-        "route_mode": route_mode,
-        "autopilot_mode": autopilot_mode,
-        "explanation": (
+    rl_suffix = (
+        f" Per-route rate limit active: {route_rpm} req/min (HTTP 429 on breach)."
+        if route_rpm is not None
+        else ""
+    )
+    return _result(
+        "PROTECTED",
+        "DEFAULT_GUARD",
+        (
             f"Allowed through guard-proxy under '{route_mode}' route policy and "
-            f"'{autopilot_mode}' autopilot monitoring."
+            f"'{autopilot_mode}' autopilot monitoring.{rl_suffix}"
         ),
-    }
+    )
 
 
 @app.get("/api/config/export")
@@ -2445,12 +2770,13 @@ async def export_config(operator: str = Depends(require_api_key)) -> Response:
     client = _get_redis(app)
     cfg = await _load_runtime_settings(client)
     policies_data = await get_policies()
+    custom_rules_data = await get_custom_rules()
     canaries_data = await _fetch_canaries_payload(client)
     allowlist_data = await get_allowlist()
     blocklist_data = await fetch_blocklist(client)
 
     snapshot = {
-        "version": "1.4",
+        "version": "2.0",
         "exported_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "exported_by": operator,
         "autopilot_mode": await _fetch_autopilot_mode(client),
@@ -2461,6 +2787,7 @@ async def export_config(operator: str = Depends(require_api_key)) -> Response:
             "digest_interval_hours": cfg["digest_interval_hours"],
         },
         "policies": policies_data["items"],
+        "custom_rules": custom_rules_data["items"],
         "custom_canaries": canaries_data["custom"],
         "allowlist": allowlist_data["items"],
         "blocklist": [b for b in blocklist_data if not b.get("auto_contained")],
@@ -2477,7 +2804,7 @@ async def import_config(
     payload: dict[str, Any],
     operator: str = Depends(require_api_key),
 ) -> dict[str, Any]:
-    """Strictly validate and restore appliance configuration snapshot before writing to Redis."""
+    """Strictly validate and restore appliance configuration snapshot (v2.0 and backward-compatible v1.4)."""
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Config payload must be a JSON object")
 
@@ -2518,6 +2845,16 @@ async def import_config(
             raise HTTPException(
                 status_code=400,
                 detail=f"Too many policies (max {_MAX_IMPORT_POLICIES})",
+            )
+
+    raw_custom_rules = payload.get("custom_rules")
+    if raw_custom_rules is not None:
+        if not isinstance(raw_custom_rules, list):
+            raise HTTPException(status_code=400, detail="'custom_rules' must be a list")
+        if len(raw_custom_rules) > _MAX_IMPORT_CUSTOM_RULES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Too many custom_rules (max {_MAX_IMPORT_CUSTOM_RULES})",
             )
 
     raw_canaries = payload.get("custom_canaries")
@@ -2563,6 +2900,8 @@ async def import_config(
             continue
         if prefix == "/" and p_mode == "bypass":
             raise HTTPException(status_code=400, detail="Cannot import bypass policy on root '/'")
+        p_rpm = _parse_optional_rate_limit(p.get("rate_limit_rpm"), "rate_limit_rpm")
+        p_burst = _parse_optional_rate_limit(p.get("rate_limit_burst"), "rate_limit_burst")
         validated_policies.append(
             (
                 prefix,
@@ -2570,7 +2909,40 @@ async def import_config(
                     "path_prefix": prefix,
                     "mode": p_mode,
                     "note": str(p.get("note", ""))[:200],
+                    "rate_limit_rpm": p_rpm,
+                    "rate_limit_burst": p_burst,
                     "updated_at": now_iso,
+                },
+            )
+        )
+
+    validated_custom_rules: list[tuple[str, dict[str, Any]]] = []
+    for idx, cr in enumerate(raw_custom_rules or [], start=1):
+        if not isinstance(cr, dict):
+            continue
+        normalized = _validate_and_normalize_rule(
+            name=str(cr.get("name", "")),
+            field=str(cr.get("field", "")),
+            header_name=str(cr.get("header_name", "")),
+            match_type=str(cr.get("match_type", "contains")),
+            pattern=str(cr.get("pattern", "")),
+            action=str(cr.get("action", "block")),
+            enabled=bool(cr.get("enabled", True)),
+            note=str(cr.get("note", "")),
+        )
+        raw_id = str(cr.get("id", "")).strip()
+        rule_id = raw_id if _CUSTOM_RULE_ID_RE.fullmatch(raw_id) else f"cr_{secrets.token_hex(6)}"
+        raw_order = cr.get("order")
+        order_val = raw_order if (isinstance(raw_order, int) and not isinstance(raw_order, bool)) else idx
+        validated_custom_rules.append(
+            (
+                rule_id,
+                {
+                    "id": rule_id,
+                    "order": order_val,
+                    **normalized,
+                    "created_at": str(cr.get("created_at") or now_iso),
+                    "created_by": str(cr.get("created_by") or operator),
                 },
             )
         )
@@ -2642,6 +3014,7 @@ async def import_config(
     client = _get_redis(app)
     restored = {
         "policies": 0,
+        "custom_rules": 0,
         "canaries": 0,
         "allowlist": 0,
         "blocklist": 0,
@@ -2654,6 +3027,9 @@ async def import_config(
     for prefix, entry in validated_policies:
         await client.hset(settings.route_policies_key, prefix, json.dumps(entry, ensure_ascii=False))
         restored["policies"] += 1
+    for rule_id, entry in validated_custom_rules:
+        await client.hset(settings.custom_rules_key, rule_id, json.dumps(entry, ensure_ascii=False))
+        restored["custom_rules"] += 1
     for path in validated_canaries:
         await client.sadd(settings.canary_paths_key, path)
         restored["canaries"] += 1
@@ -2676,8 +3052,9 @@ async def import_config(
             "mitre_attack_id": "",
             "attack_type": "Config Backup",
             "reason": (
-                f"Imported policies={restored['policies']} canaries={restored['canaries']} "
-                f"allow={restored['allowlist']} block={restored['blocklist']} (by={operator})"
+                f"Imported policies={restored['policies']} rules={restored['custom_rules']} "
+                f"canaries={restored['canaries']} allow={restored['allowlist']} "
+                f"block={restored['blocklist']} (by={operator})"
             ),
             "autopilot_mode": await _fetch_autopilot_mode(client),
         }

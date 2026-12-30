@@ -1,9 +1,24 @@
 import os
+from typing import Any
+from urllib.parse import urlsplit
+
+
+def redis_from_url_kwargs(
+    redis_url: str,
+    redis_password: str | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Build kwargs for redis.from_url(), passing REDIS_PASSWORD separately when not in URL."""
+    kwargs = dict(extra)
+    if redis_password and urlsplit(redis_url).password is None:
+        kwargs["password"] = redis_password
+    return kwargs
 
 
 class Settings:
     def __init__(self) -> None:
         self.redis_url: str = os.getenv("REDIS_URL", "redis://redis:6379/0")
+        self.redis_password: str = os.getenv("REDIS_PASSWORD", "")
         self.log_stream_key: str = os.getenv("LOG_STREAM_KEY", "soc:logs")
         self.tier1_stream_key: str = os.getenv("TIER1_STREAM_KEY", "soc:tier1_events")
         self.alerts_stream_key: str = os.getenv("ALERTS_STREAM_KEY", "soc:alerts")
@@ -156,6 +171,7 @@ class Settings:
         self.session_secret: str = os.getenv("SESSION_SECRET", "").strip() or self.soc_api_key
         self.session_ttl_seconds: int = int(os.getenv("SESSION_TTL_SECONDS", "43200"))
         self.route_policies_key: str = os.getenv("ROUTE_POLICIES_KEY", "soc:route_policies")
+        self.custom_rules_key: str = os.getenv("CUSTOM_RULES_KEY", "soc:custom_rules")
         self.runtime_settings_key: str = os.getenv("RUNTIME_SETTINGS_KEY", "soc:settings")
         self.canary_paths_key: str = os.getenv("CANARY_PATHS_KEY", "soc:canary_paths")
         self.admin_hash_key: str = os.getenv("ADMIN_HASH_KEY", "soc:auth:admin_hash")

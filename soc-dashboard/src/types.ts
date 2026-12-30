@@ -108,7 +108,28 @@ export interface RoutePolicy {
   path_prefix: string;
   mode: RoutePolicyMode;
   note: string;
+  rate_limit_rpm?: number | null;
+  rate_limit_burst?: number | null;
   updated_at?: string;
+}
+
+export type CustomRuleField = "user_agent" | "header" | "method" | "path";
+export type CustomRuleMatchType = "contains" | "exact" | "prefix";
+export type CustomRuleAction = "allow" | "block" | "decoy";
+
+export interface CustomRule {
+  id: string;
+  order?: number;
+  name: string;
+  field: CustomRuleField;
+  header_name: string;
+  match_type: CustomRuleMatchType;
+  pattern: string;
+  action: CustomRuleAction;
+  enabled: boolean;
+  note: string;
+  created_at?: string;
+  created_by?: string;
 }
 
 export interface RuntimeSettings {
@@ -179,9 +200,20 @@ export interface CanaryPathsResponse {
 export interface AccessSimulateResult {
   client_ip: string;
   path: string;
-  decision: "ALLOW" | "BYPASS" | "CANARY" | "BLOCK_403" | "DECOY" | "PROTECTED";
+  method?: string;
+  decision:
+    | "ALLOW"
+    | "BYPASS"
+    | "CANARY"
+    | "BLOCK_403"
+    | "DECOY"
+    | "PROTECTED"
+    | "CUSTOM_RULE_ALLOW"
+    | "CUSTOM_RULE_BLOCK_403"
+    | "CUSTOM_RULE_DECOY";
   matched_rule: string;
   route_mode: string;
+  rate_limit_rpm?: number | null;
   autopilot_mode: AutopilotMode;
   explanation: string;
 }
@@ -190,6 +222,7 @@ export interface ConfigImportResult {
   status: string;
   restored: {
     policies: number;
+    custom_rules?: number;
     canaries: number;
     allowlist: number;
     blocklist: number;

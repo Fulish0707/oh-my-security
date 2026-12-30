@@ -19,6 +19,8 @@ COPY red-agent/ /app/red-agent/
 COPY guard-proxy/ /app/guard-proxy/
 COPY benchmarks/ /app/benchmarks/
 COPY scripts/ /app/scripts/
+COPY deploy/ /app/deploy/
+COPY .github/ /app/.github/
 COPY tests/ /app/tests/
 COPY docker-compose.yml /app/docker-compose.yml
 COPY docker-compose.prod.yml /app/docker-compose.prod.yml

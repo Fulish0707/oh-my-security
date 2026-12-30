@@ -32,6 +32,7 @@ ADMIN_PASSWORD = os.environ.get("E2E_ADMIN_PASSWORD", "aegis-admin")
 VIEWER_USERNAME = os.environ.get("E2E_VIEWER_USERNAME", "").strip()
 VIEWER_PASSWORD = os.environ.get("E2E_VIEWER_PASSWORD", "").strip()
 SOC_API_KEY = os.environ.get("E2E_SOC_API_KEY", "mini-soc-dev-key")
+EXPECT_LLM = os.environ.get("E2E_EXPECT_LLM", "true").strip().lower() in ("1", "true", "yes")
 
 ALLOWED_HOSTS = {
     urlparse(BASE_URL).hostname,
@@ -140,21 +141,31 @@ def _ensure_at_least_one_alert() -> None:
     r = httpx.get(f"{BASE_URL}/api/alerts?limit=1", headers=headers, timeout=5.0)
     if r.status_code == 200 and len(r.json().get("items", [])) > 0:
         return
-    # Cold/empty Redis: trigger a single built-in canary probe through guard-proxy
-    try:
-        httpx.get(
-            f"{GUARD_PROXY_URL}/api/v1/debug/config",
-            headers={"X-Forwarded-For": "203.0.113.250"},
-            timeout=5.0,
-        )
-    except httpx.HTTPError:
-        return
-    deadline = time.monotonic() + 8.0
+    # Cold/empty Redis: trigger a built-in canary probe through guard-proxy and wait
+    # for blue-core (including cold FastEmbed/Qdrant init on CI runners) to emit an alert.
+    wait_seconds = float(os.environ.get("E2E_ALERT_WAIT_SECONDS", "45"))
+    def _send_probe() -> None:
+        try:
+            httpx.get(
+                f"{GUARD_PROXY_URL}/api/v1/debug/config",
+                headers={"X-Forwarded-For": "203.0.113.250"},
+                timeout=5.0,
+            )
+        except httpx.HTTPError:
+            pass
+
+    _send_probe()
+    start = time.monotonic()
+    deadline = start + wait_seconds
+    reprobed = False
     while time.monotonic() < deadline:
         r = httpx.get(f"{BASE_URL}/api/alerts?limit=1", headers=headers, timeout=5.0)
         if r.status_code == 200 and len(r.json().get("items", [])) > 0:
             return
-        time.sleep(0.4)
+        if not reprobed and (time.monotonic() - start) >= 15.0:
+            _send_probe()
+            reprobed = True
+        time.sleep(0.5)
 
 
 def test_airgap_security_headers_and_login_flow(
@@ -201,12 +212,16 @@ def test_airgap_security_headers_and_login_flow(
         f"Expected /ws/events WebSocket connection, saw: {monitor.websockets}"
     )
 
-    # All 4 backend services report UP
+    # Core backend services report UP (8B GPU SLM checked UP when E2E_EXPECT_LLM=true)
     health_section = page.locator("section", has_text="System health")
-    for svc in ("Redis Bus", "Qdrant KB", "8B GPU SLM", "Guard Proxy"):
+    for svc in ("Redis Bus", "Qdrant KB", "Guard Proxy"):
         row = health_section.locator("li", has_text=svc)
         expect(row).to_be_visible()
         expect(row).to_contain_text("UP")
+    llm_row = health_section.locator("li", has_text="8B GPU SLM")
+    expect(llm_row).to_be_visible()
+    if EXPECT_LLM:
+        expect(llm_row).to_contain_text("UP")
 
     monitor.assert_clean()
 
@@ -218,8 +233,10 @@ def test_overview_live_websocket_drawer_and_selftest(
     _ensure_at_least_one_alert()
     _login_as_admin(page)
 
-    # KPI cards and Recent high-priority events populated from live snapshot
+    # KPI cards, Hardening checklist, and Recent high-priority events populated from live snapshot
     expect(page.get_by_text("Requests inspected")).to_be_visible()
+    expect(page.get_by_text("Hardening checklist", exact=True)).to_be_visible()
+    expect(page.get_by_text(re.compile(r"^\d / 4 complete$"))).to_be_visible()
     expect(page.get_by_text("Recent high-priority events")).to_be_visible()
 
     # Pause / Resume live stream toggle
@@ -365,6 +382,45 @@ def test_access_control_simulator_and_cidr_block_cleanup(
             headers={"X-API-Key": SOC_API_KEY},
             timeout=5.0,
         )
+
+    # 4. Custom Rules sub-tab: create temporary User-Agent block rule, verify in simulator, delete
+    rule_name = "e2e-block-badbot"
+    try:
+        page.get_by_role("button", name=re.compile(r"^Custom Rules")).click()
+        page.get_by_label("Custom rule name").fill(rule_name)
+        page.get_by_label("Custom rule field").select_option("user_agent")
+        page.get_by_label("Custom rule match type").select_option("contains")
+        page.get_by_label("Custom rule pattern").fill("e2e-badbot")
+        page.get_by_label("Custom rule action").select_option("block")
+        page.get_by_role("button", name="Add rule").click()
+
+        rule_row = page.locator("tbody tr", has_text=rule_name)
+        expect(rule_row).to_be_visible()
+
+        # Verify Test access simulator matches CUSTOM_RULE_BLOCK_403 with User-Agent
+        sim_ip.fill("203.0.113.88")
+        sim_path.fill("/api/v1/customers")
+        sim_section.get_by_label("Simulate User-Agent").fill("Mozilla/5.0 e2e-badbot/1.0")
+        sim_btn.click()
+        expect(sim_section.get_by_text("CUSTOM_RULE_BLOCK_403", exact=True)).to_be_visible()
+
+        # Delete temporary custom rule via UI
+        rule_row.get_by_label(f"Delete custom rule {rule_name}").click()
+        expect(rule_row).not_to_be_visible()
+    finally:
+        r_rules = httpx.get(
+            f"{BASE_URL}/api/rules",
+            headers={"X-API-Key": SOC_API_KEY},
+            timeout=5.0,
+        )
+        if r_rules.status_code == 200:
+            for item in r_rules.json().get("items", []):
+                if item.get("name") == rule_name and item.get("id"):
+                    httpx.delete(
+                        f"{BASE_URL}/api/rules/{quote(str(item['id']), safe='')}",
+                        headers={"X-API-Key": SOC_API_KEY},
+                        timeout=5.0,
+                    )
 
     monitor.assert_clean()
 
@@ -546,12 +602,14 @@ def test_viewer_rbac_readonly_ui(
     page.keyboard.press("Escape")
     expect(drawer).not_to_be_visible()
 
-    # Access Control: mutation controls disabled, read-only simulator still enabled
+    # Access Control: mutation controls disabled (including Custom Rules), read-only simulator still enabled
     _nav_to(page, "Access Control")
     expect(page.get_by_role("button", name="Block 403")).to_be_disabled()
     expect(page.get_by_role("button", name="Allowlist", exact=True)).to_be_disabled()
     expect(page.get_by_role("button", name="Decoy", exact=True)).to_be_disabled()
     expect(page.get_by_role("button", name="Simulate")).to_be_enabled()
+    page.get_by_role("button", name=re.compile(r"^Custom Rules")).click()
+    expect(page.get_by_role("button", name="Add rule")).to_be_disabled()
 
     # Settings & Reports: Admin only badge, disabled mutations & Export Config JSON disabled
     _nav_to(page, "Settings & Reports")

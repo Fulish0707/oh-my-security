@@ -30,3 +30,26 @@ jobs:
           docker compose --profile benchmark run --rm benchmark python /app/benchmarks/redteam_breaker_r4.py
           docker compose --profile benchmark run --rm benchmark python /app/benchmarks/adaptive_soc_eval.py --mode offline
           docker compose --profile benchmark run --rm benchmark python /app/benchmarks/redteam_audit.py
+
+  e2e-browser:
+    runs-on: ubuntu-latest
+    env:
+      E2E_EXPECT_LLM: "false"
+      VIEWER_USERNAME: "auditor"
+      VIEWER_PASSWORD: "auditor-e2e-ci-password"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Start AEGIS stack for browser E2E (without GPU LLM)
+        run: |
+          docker compose up -d --build --wait redis qdrant target-api guard-proxy blue-core blue-core-api soc-dashboard
+
+      - name: Run Playwright headless-browser E2E suite
+        run: |
+          docker compose --profile e2e run --rm --build e2e-browser
+
+      - name: Tear down E2E stack
+        if: always()
+        run: |
+          docker compose --profile e2e down -v --remove-orphans

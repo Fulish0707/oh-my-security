@@ -313,7 +313,7 @@ def test_config_export_and_import_round_trip(tmp_path):
         exp = client.get("/api/config/export", headers=headers)
         assert exp.status_code == 200
         backup = json.loads(exp.content.decode("utf-8"))
-        assert backup["version"] == "1.4"
+        assert backup["version"] == "2.0"
         assert "webhook_url" not in backup["settings"]
         assert backup["settings"]["digest_interval_hours"] == 12
 

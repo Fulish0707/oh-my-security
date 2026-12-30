@@ -68,9 +68,14 @@ def test_prod_compose_enforces_no_new_privileges_and_redis_auth() -> None:
     assert "REDISCLI_AUTH" in (redis_svc.get("environment") or {})
 
     for client_svc in ("guard-proxy", "blue-core", "blue-core-api"):
-        redis_url = str((services[client_svc].get("environment") or {}).get("REDIS_URL", ""))
-        assert "REDIS_PASSWORD" in redis_url, (
-            f"docker-compose.prod.yml service '{client_svc}' REDIS_URL missing REDIS_PASSWORD auth"
+        env = services[client_svc].get("environment") or {}
+        redis_url = str(env.get("REDIS_URL", ""))
+        redis_pw = str(env.get("REDIS_PASSWORD", ""))
+        assert redis_url.startswith("redis://"), (
+            f"docker-compose.prod.yml service '{client_svc}' missing REDIS_URL"
+        )
+        assert "REDIS_PASSWORD" in redis_pw, (
+            f"docker-compose.prod.yml service '{client_svc}' missing decoupled REDIS_PASSWORD auth"
         )
 
 

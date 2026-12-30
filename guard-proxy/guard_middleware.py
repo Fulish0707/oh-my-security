@@ -9,11 +9,23 @@ import random
 import re
 import time
 from typing import Any
-from urllib.parse import parse_qsl, quote_plus
+from urllib.parse import parse_qsl, quote_plus, urlsplit
 
 import redis.asyncio as redis
 
 logger = logging.getLogger("guard-proxy.middleware")
+
+
+def _redis_connect_kwargs(
+    redis_url: str,
+    redis_password: str | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Build kwargs for redis.from_url(), passing REDIS_PASSWORD separately when not in URL."""
+    kwargs = dict(extra)
+    if redis_password and urlsplit(redis_url).password is None:
+        kwargs["password"] = redis_password
+    return kwargs
 
 SENSITIVE_KEY_FRAGMENTS = (
     "password",
@@ -177,8 +189,10 @@ class FailOpenBlocklist:
         enabled: bool = True,
         lookup_timeout: float = 0.15,
         cache_ttl_seconds: float = 2.0,
+        redis_password: str | None = None,
     ) -> None:
         self.redis_url = redis_url
+        self.redis_password = redis_password
         self.blocklist_key = blocklist_key
         self.enabled = enabled
         self.lookup_timeout = lookup_timeout
@@ -194,10 +208,14 @@ class FailOpenBlocklist:
         try:
             self._client = redis.from_url(
                 self.redis_url,
-                decode_responses=True,
-                socket_connect_timeout=0.1,
-                socket_timeout=0.1,
-                retry_on_timeout=False,
+                **_redis_connect_kwargs(
+                    self.redis_url,
+                    self.redis_password,
+                    decode_responses=True,
+                    socket_connect_timeout=0.1,
+                    socket_timeout=0.1,
+                    retry_on_timeout=False,
+                ),
             )
         except Exception as exc:
             self._warn_rate_limited(f"Blocklist Redis init failed (fail-open): {exc}")
@@ -305,8 +323,10 @@ class FailOpenAllowlistStore:
         enabled: bool = True,
         cache_ttl_seconds: float = 2.0,
         lookup_timeout: float = 0.15,
+        redis_password: str | None = None,
     ) -> None:
         self.redis_url = redis_url
+        self.redis_password = redis_password
         self.allowlist_key = allowlist_key
         self.enabled = enabled
         self.cache_ttl_seconds = max(0.0, float(cache_ttl_seconds))
@@ -323,10 +343,14 @@ class FailOpenAllowlistStore:
         try:
             self._client = redis.from_url(
                 self.redis_url,
-                decode_responses=True,
-                socket_connect_timeout=0.1,
-                socket_timeout=0.1,
-                retry_on_timeout=False,
+                **_redis_connect_kwargs(
+                    self.redis_url,
+                    self.redis_password,
+                    decode_responses=True,
+                    socket_connect_timeout=0.1,
+                    socket_timeout=0.1,
+                    retry_on_timeout=False,
+                ),
             )
         except Exception as exc:
             self._warn_rate_limited(f"AllowlistStore Redis init failed (fail-open): {exc}")
@@ -408,8 +432,10 @@ class FailOpenCanaryStore:
         base_paths: frozenset[str] = frozenset(),
         cache_ttl_seconds: float = 2.0,
         lookup_timeout: float = 0.15,
+        redis_password: str | None = None,
     ) -> None:
         self.redis_url = redis_url
+        self.redis_password = redis_password
         self.canary_key = canary_key
         self.base_paths = frozenset(
             (normalize_and_validate_path(p) or p).lower() for p in base_paths
@@ -427,10 +453,14 @@ class FailOpenCanaryStore:
         try:
             self._client = redis.from_url(
                 self.redis_url,
-                decode_responses=True,
-                socket_connect_timeout=0.1,
-                socket_timeout=0.1,
-                retry_on_timeout=False,
+                **_redis_connect_kwargs(
+                    self.redis_url,
+                    self.redis_password,
+                    decode_responses=True,
+                    socket_connect_timeout=0.1,
+                    socket_timeout=0.1,
+                    retry_on_timeout=False,
+                ),
             )
         except Exception as exc:
             self._warn_rate_limited(f"CanaryStore Redis init failed (fail-open): {exc}")
@@ -500,13 +530,16 @@ class FailOpenPolicyStore:
         policies_key: str = "soc:route_policies",
         cache_ttl_seconds: float = 2.0,
         lookup_timeout: float = 0.15,
+        redis_password: str | None = None,
     ) -> None:
         self.redis_url = redis_url
+        self.redis_password = redis_password
         self.policies_key = policies_key
         self.cache_ttl_seconds = cache_ttl_seconds
         self.lookup_timeout = lookup_timeout
         self._client: Any | None = None
         self._cache: list[tuple[str, str]] = []
+        self._detail_cache: list[dict[str, Any]] = []
         self._cache_ts: float = -1e9
         self._last_warn_ts: float = 0.0
 
@@ -516,13 +549,233 @@ class FailOpenPolicyStore:
         try:
             self._client = redis.from_url(
                 self.redis_url,
-                decode_responses=True,
-                socket_connect_timeout=0.1,
-                socket_timeout=0.1,
-                retry_on_timeout=False,
+                **_redis_connect_kwargs(
+                    self.redis_url,
+                    self.redis_password,
+                    decode_responses=True,
+                    socket_connect_timeout=0.1,
+                    socket_timeout=0.1,
+                    retry_on_timeout=False,
+                ),
             )
         except Exception as exc:
             self._warn_rate_limited(f"PolicyStore Redis init failed (fail-open): {exc}")
+            self._client = None
+
+    async def stop(self) -> None:
+        if self._client is not None:
+            try:
+                await self._client.aclose()
+            except Exception:
+                pass
+            self._client = None
+
+    def _warn_rate_limited(self, msg: str, interval: float = 10.0) -> None:
+        now = time.monotonic()
+        if now - self._last_warn_ts >= interval:
+            self._last_warn_ts = now
+            logger.warning(msg)
+
+    def invalidate_cache(self) -> None:
+        self._cache_ts = -1e9
+
+    @staticmethod
+    def _parse_optional_limit(raw: Any) -> int | None:
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            val = int(raw)
+        except (ValueError, TypeError):
+            return None
+        if 1 <= val <= 10000:
+            return val
+        return None
+
+    async def _refresh_cache(self) -> None:
+        if self._client is None:
+            return
+        now = time.monotonic()
+        if now - self._cache_ts < self.cache_ttl_seconds:
+            return
+        hgetall_fn = getattr(self._client, "hgetall", None)
+        if not callable(hgetall_fn):
+            return
+        try:
+            raw_map = await asyncio.wait_for(
+                hgetall_fn(self.policies_key),
+                timeout=self.lookup_timeout,
+            )
+            parsed_details: list[dict[str, Any]] = []
+            for prefix, raw_val in (raw_map or {}).items():
+                mode = "standard"
+                rate_limit_rpm: int | None = None
+                rate_limit_burst: int | None = None
+                if isinstance(raw_val, str) and raw_val.startswith("{"):
+                    try:
+                        parsed_obj = json.loads(raw_val)
+                        if isinstance(parsed_obj, dict):
+                            mode = str(parsed_obj.get("mode", "standard")).lower()
+                            rate_limit_rpm = self._parse_optional_limit(
+                                parsed_obj.get("rate_limit_rpm")
+                            )
+                            rate_limit_burst = self._parse_optional_limit(
+                                parsed_obj.get("rate_limit_burst")
+                            )
+                    except (ValueError, TypeError):
+                        mode = "standard"
+                elif isinstance(raw_val, str):
+                    mode = raw_val.strip().lower()
+                if mode not in ("strict", "standard", "observe", "bypass"):
+                    mode = "standard"
+                norm_prefix = normalize_and_validate_path(str(prefix))
+                if norm_prefix is None:
+                    continue
+                parsed_details.append(
+                    {
+                        "path_prefix": norm_prefix,
+                        "mode": mode,
+                        "rate_limit_rpm": rate_limit_rpm,
+                        "rate_limit_burst": rate_limit_burst,
+                    }
+                )
+            parsed_details.sort(key=lambda item: len(item["path_prefix"]), reverse=True)
+            self._detail_cache = parsed_details
+            self._cache = [(item["path_prefix"], item["mode"]) for item in parsed_details]
+            self._cache_ts = now
+        except Exception as exc:
+            self._warn_rate_limited(f"PolicyStore lookup failed (fail-open): {exc}")
+
+    async def match_detail(self, path: str) -> dict[str, Any]:
+        await self._refresh_cache()
+        p = normalize_and_validate_path(path or "/") or "/"
+        for item in self._detail_cache:
+            prefix = item["path_prefix"]
+            if prefix == "/" or p == prefix or p.startswith(prefix + "/"):
+                return item
+        return {
+            "path_prefix": "",
+            "mode": "standard",
+            "rate_limit_rpm": None,
+            "rate_limit_burst": None,
+        }
+
+    async def match(self, path: str) -> str:
+        detail = await self.match_detail(path)
+        return str(detail["mode"])
+
+
+VALID_RULE_FIELDS = frozenset({"user_agent", "header", "method", "path"})
+VALID_RULE_MATCH_TYPES = frozenset({"contains", "exact", "prefix"})
+VALID_RULE_ACTIONS = frozenset({"allow", "block", "decoy"})
+
+
+def evaluate_custom_rules(
+    rules: list[dict[str, Any]],
+    *,
+    method: str,
+    path: str,
+    headers: Any,
+) -> dict[str, Any] | None:
+    """Evaluate ordered custom rules using linear O(N) string matching only (zero regex / ReDoS)."""
+    if not rules:
+        return None
+    lower_headers: dict[str, list[str]] = {}
+    if headers is not None:
+        multi_fn = getattr(headers, "multi_items", None)
+        items_fn = multi_fn if callable(multi_fn) else getattr(headers, "items", None)
+        if callable(items_fn):
+            for k, v in items_fn():
+                lower_headers.setdefault(str(k).strip().lower(), []).append(str(v))
+
+    norm_path = normalize_and_validate_path(path or "/") or "/"
+    method_lower = (method or "").strip().lower()
+
+    for rule in rules:
+        if not isinstance(rule, dict) or not rule.get("enabled", True):
+            continue
+        field = str(rule.get("field", "")).strip().lower()
+        match_type = str(rule.get("match_type", "contains")).strip().lower()
+        pattern = str(rule.get("pattern", ""))
+        action = str(rule.get("action", "")).strip().lower()
+        if (
+            not pattern
+            or field not in VALID_RULE_FIELDS
+            or match_type not in VALID_RULE_MATCH_TYPES
+            or action not in VALID_RULE_ACTIONS
+        ):
+            continue
+
+        if field == "user_agent":
+            candidates = [val.lower() for val in lower_headers.get("user-agent", [""])]
+            pat = pattern.lower()
+        elif field == "header":
+            hdr_name = str(rule.get("header_name", "")).strip().lower()
+            if not hdr_name:
+                continue
+            candidates = [val.lower() for val in lower_headers.get(hdr_name, [""])]
+            pat = pattern.lower()
+        elif field == "method":
+            candidates = [method_lower]
+            pat = pattern.strip().lower()
+        else:  # field == "path"
+            candidates = [norm_path]
+            if match_type in ("exact", "prefix") and pattern.startswith("/"):
+                pat = normalize_and_validate_path(pattern) or pattern
+            else:
+                pat = pattern
+
+        if match_type == "exact":
+            matched = any(c == pat for c in candidates)
+        elif match_type == "prefix":
+            matched = any(c.startswith(pat) for c in candidates)
+        else:  # contains
+            matched = any(pat in c for c in candidates)
+
+        if matched:
+            return rule
+    return None
+
+
+class FailOpenCustomRuleStore:
+    """Dynamic ordered custom Header/UA/Method/Path rules backed by Redis Hash with 2s cache (Fail-Open)."""
+
+    def __init__(
+        self,
+        redis_url: str,
+        rules_key: str = "soc:custom_rules",
+        enabled: bool = True,
+        cache_ttl_seconds: float = 2.0,
+        lookup_timeout: float = 0.15,
+        redis_password: str | None = None,
+    ) -> None:
+        self.redis_url = redis_url
+        self.redis_password = redis_password
+        self.rules_key = rules_key
+        self.enabled = enabled
+        self.cache_ttl_seconds = max(0.0, float(cache_ttl_seconds))
+        self.lookup_timeout = lookup_timeout
+        self._client: Any | None = None
+        self._cache: list[dict[str, Any]] = []
+        self._cache_ts: float = -1e9
+        self._last_warn_ts: float = 0.0
+
+    async def start(self) -> None:
+        if not self.enabled or self._client is not None:
+            return
+        try:
+            self._client = redis.from_url(
+                self.redis_url,
+                **_redis_connect_kwargs(
+                    self.redis_url,
+                    self.redis_password,
+                    decode_responses=True,
+                    socket_connect_timeout=0.1,
+                    socket_timeout=0.1,
+                    retry_on_timeout=False,
+                ),
+            )
+        except Exception as exc:
+            self._warn_rate_limited(f"CustomRuleStore Redis init failed (fail-open): {exc}")
             self._client = None
 
     async def stop(self) -> None:
@@ -546,45 +799,204 @@ class FailOpenPolicyStore:
         if self._client is None:
             return
         now = time.monotonic()
-        if now - self._cache_ts < self.cache_ttl_seconds:
+        if self.cache_ttl_seconds > 0 and (now - self._cache_ts) < self.cache_ttl_seconds:
             return
         hgetall_fn = getattr(self._client, "hgetall", None)
         if not callable(hgetall_fn):
             return
         try:
             raw_map = await asyncio.wait_for(
-                hgetall_fn(self.policies_key),
+                hgetall_fn(self.rules_key),
                 timeout=self.lookup_timeout,
             )
-            parsed_list: list[tuple[str, str]] = []
-            for prefix, raw_val in (raw_map or {}).items():
-                mode = "standard"
-                if isinstance(raw_val, str) and raw_val.startswith("{"):
-                    try:
-                        mode = str(json.loads(raw_val).get("mode", "standard")).lower()
-                    except (ValueError, TypeError):
-                        mode = "standard"
-                elif isinstance(raw_val, str):
-                    mode = raw_val.strip().lower()
-                if mode not in ("strict", "standard", "observe", "bypass"):
-                    mode = "standard"
-                norm_prefix = normalize_and_validate_path(str(prefix))
-                if norm_prefix is None:
+            parsed: list[dict[str, Any]] = []
+            for rule_id, raw_val in (raw_map or {}).items():
+                if not isinstance(raw_val, str):
                     continue
-                parsed_list.append((norm_prefix, mode))
-            parsed_list.sort(key=lambda item: len(item[0]), reverse=True)
-            self._cache = parsed_list
+                try:
+                    obj = json.loads(raw_val)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                obj.setdefault("id", str(rule_id))
+                parsed.append(obj)
+            parsed.sort(
+                key=lambda r: (
+                    int(r["order"])
+                    if isinstance(r.get("order"), int) and not isinstance(r.get("order"), bool)
+                    else 0,
+                    str(r.get("created_at", "")),
+                    str(r.get("id", "")),
+                )
+            )
+            self._cache = parsed
             self._cache_ts = now
         except Exception as exc:
-            self._warn_rate_limited(f"PolicyStore lookup failed (fail-open): {exc}")
+            self._warn_rate_limited(f"CustomRuleStore lookup failed (fail-open): {exc}")
 
-    async def match(self, path: str) -> str:
+    async def match(
+        self,
+        *,
+        method: str,
+        path: str,
+        headers: Any,
+    ) -> dict[str, Any] | None:
+        if not self.enabled or self._client is None:
+            return None
         await self._refresh_cache()
-        p = normalize_and_validate_path(path or "/") or "/"
-        for prefix, mode in self._cache:
-            if prefix == "/" or p == prefix or p.startswith(prefix + "/"):
-                return mode
-        return "standard"
+        return evaluate_custom_rules(self._cache, method=method, path=path, headers=headers)
+
+
+class FailOpenRouteRateLimiter:
+    """Fail-open per-route fixed-window rate limiter backed by Redis with bounded local fallback."""
+
+    def __init__(
+        self,
+        redis_url: str | None = None,
+        redis_prefix: str = "soc:rl",
+        enabled: bool = True,
+        lookup_timeout: float = 0.15,
+        window_seconds: int = 60,
+        max_tracked_keys: int = 5000,
+        redis_password: str | None = None,
+    ) -> None:
+        self.redis_url = redis_url
+        self.redis_password = redis_password
+        self.redis_prefix = redis_prefix
+        self.enabled = enabled
+        self.lookup_timeout = lookup_timeout
+        self.window_seconds = max(1, int(window_seconds))
+        self.max_tracked_keys = max(100, int(max_tracked_keys))
+        self._client: Any | None = None
+        self._local_windows: OrderedDict[str, tuple[float, int]] = OrderedDict()
+        self._last_warn_ts: float = 0.0
+
+    async def start(self) -> None:
+        if not self.enabled or not self.redis_url or self._client is not None:
+            return
+        try:
+            self._client = redis.from_url(
+                self.redis_url,
+                **_redis_connect_kwargs(
+                    self.redis_url,
+                    self.redis_password,
+                    decode_responses=True,
+                    socket_connect_timeout=0.1,
+                    socket_timeout=0.1,
+                    retry_on_timeout=False,
+                ),
+            )
+        except Exception as exc:
+            self._warn_rate_limited(f"RouteRateLimiter Redis init failed (fail-open): {exc}")
+            self._client = None
+
+    async def stop(self) -> None:
+        if self._client is not None:
+            try:
+                await self._client.aclose()
+            except Exception:
+                pass
+            self._client = None
+
+    def _warn_rate_limited(self, msg: str, interval: float = 10.0) -> None:
+        now = time.monotonic()
+        if now - self._last_warn_ts >= interval:
+            self._last_warn_ts = now
+            logger.warning(msg)
+
+    def _check_local(self, key: str, effective_cap: int) -> tuple[bool, int]:
+        now = time.monotonic()
+        existing = self._local_windows.get(key)
+        if existing is None or (now - existing[0]) >= self.window_seconds:
+            self._local_windows[key] = (now, 1)
+            self._local_windows.move_to_end(key)
+            while len(self._local_windows) > self.max_tracked_keys:
+                self._local_windows.popitem(last=False)
+            return True, 0
+        win_start, count = existing
+        new_count = count + 1
+        self._local_windows[key] = (win_start, new_count)
+        self._local_windows.move_to_end(key)
+        if new_count > effective_cap:
+            remaining = max(1, int(self.window_seconds - (now - win_start)) + 1)
+            return False, remaining
+        return True, 0
+
+    async def check(
+        self,
+        prefix: str,
+        client_ip: str,
+        limit_rpm: int,
+        burst: int | None = None,
+    ) -> tuple[bool, int]:
+        """Return (allowed, retry_after_seconds). Strictly fails open on Redis error/timeout."""
+        if not self.enabled or limit_rpm <= 0:
+            return True, 0
+        effective_cap = int(limit_rpm) + (int(burst) if (burst is not None and int(burst) > 0) else 0)
+        ip_str = canonicalize_ip(client_ip)
+        key = f"{self.redis_prefix}:{prefix}:{ip_str}"
+
+        if self._client is None:
+            return self._check_local(key, effective_cap)
+
+        try:
+            eval_fn = getattr(self._client, "eval", None)
+            if callable(eval_fn):
+                res = await asyncio.wait_for(
+                    eval_fn(
+                        "local c = redis.call('INCR', KEYS[1]); "
+                        "if c == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end; "
+                        "local t = redis.call('TTL', KEYS[1]); "
+                        "if t == -1 then redis.call('EXPIRE', KEYS[1], ARGV[1]); t = tonumber(ARGV[1]) end; "
+                        "return {c, t}",
+                        1,
+                        key,
+                        self.window_seconds,
+                    ),
+                    timeout=self.lookup_timeout,
+                )
+                count = int(res[0])
+                ttl_val = int(res[1])
+                if count > effective_cap:
+                    retry_after = ttl_val if ttl_val > 0 else self.window_seconds
+                    return False, max(1, retry_after)
+                return True, 0
+
+            count = await asyncio.wait_for(
+                self._client.incr(key),
+                timeout=self.lookup_timeout,
+            )
+            if int(count) == 1:
+                await asyncio.wait_for(
+                    self._client.expire(key, self.window_seconds),
+                    timeout=self.lookup_timeout,
+                )
+            if int(count) > effective_cap:
+                retry_after = self.window_seconds
+                ttl_fn = getattr(self._client, "ttl", None)
+                if callable(ttl_fn):
+                    try:
+                        ttl_val = await asyncio.wait_for(
+                            ttl_fn(key),
+                            timeout=self.lookup_timeout,
+                        )
+                        if ttl_val is not None and int(ttl_val) == -1:
+                            # Self-heal orphaned key missing TTL so IP is never permanently locked out
+                            await asyncio.wait_for(
+                                self._client.expire(key, self.window_seconds),
+                                timeout=self.lookup_timeout,
+                            )
+                            retry_after = self.window_seconds
+                        elif ttl_val is not None and int(ttl_val) > 0:
+                            retry_after = int(ttl_val)
+                    except Exception:
+                        pass
+                return False, max(1, retry_after)
+            return True, 0
+        except Exception as exc:
+            self._warn_rate_limited(f"RouteRateLimiter Redis error (fail-open): {exc}")
+            return True, 0
 
 
 class FailOpenDeceptionStore:
@@ -596,8 +1008,10 @@ class FailOpenDeceptionStore:
         deceive_key: str = "soc:deceive",
         enabled: bool = True,
         lookup_timeout: float = 0.15,
+        redis_password: str | None = None,
     ) -> None:
         self.redis_url = redis_url
+        self.redis_password = redis_password
         self.deceive_key = deceive_key
         self.enabled = enabled
         self.lookup_timeout = lookup_timeout
@@ -610,10 +1024,14 @@ class FailOpenDeceptionStore:
         try:
             self._client = redis.from_url(
                 self.redis_url,
-                decode_responses=True,
-                socket_connect_timeout=0.1,
-                socket_timeout=0.1,
-                retry_on_timeout=False,
+                **_redis_connect_kwargs(
+                    self.redis_url,
+                    self.redis_password,
+                    decode_responses=True,
+                    socket_connect_timeout=0.1,
+                    socket_timeout=0.1,
+                    retry_on_timeout=False,
+                ),
             )
         except Exception as exc:
             self._warn_rate_limited(f"Deception Redis init failed (fail-open): {exc}")
@@ -674,6 +1092,7 @@ class AdaptiveTarpit:
         redis_url: str | None = None,
         redis_prefix: str = "soc:tarpit",
         lookup_timeout: float = 0.1,
+        redis_password: str | None = None,
     ) -> None:
         self.enabled = enabled
         self.base_delay_ms = base_delay_ms
@@ -681,6 +1100,7 @@ class AdaptiveTarpit:
         self.window_seconds = window_seconds
         self.max_tracked_ips = max_tracked_ips
         self.redis_url = redis_url
+        self.redis_password = redis_password
         self.redis_prefix = redis_prefix
         self.lookup_timeout = lookup_timeout
 
@@ -701,10 +1121,14 @@ class AdaptiveTarpit:
         try:
             self._client = redis.from_url(
                 self.redis_url,
-                decode_responses=True,
-                socket_connect_timeout=self.lookup_timeout,
-                socket_timeout=self.lookup_timeout,
-                retry_on_timeout=False,
+                **_redis_connect_kwargs(
+                    self.redis_url,
+                    self.redis_password,
+                    decode_responses=True,
+                    socket_connect_timeout=self.lookup_timeout,
+                    socket_timeout=self.lookup_timeout,
+                    retry_on_timeout=False,
+                ),
             )
         except Exception as exc:
             self._warn_rate_limited(f"Tarpit Redis init failed (fail-open): {exc}")
@@ -856,8 +1280,10 @@ class AsyncRedisLogShipper:
         queue_maxsize: int = 1000,
         stream_maxlen: int = 10000,
         socket_timeout: float = 0.5,
+        redis_password: str | None = None,
     ) -> None:
         self.redis_url = redis_url
+        self.redis_password = redis_password
         self.stream_key = stream_key
         self.stream_maxlen = stream_maxlen
         self.socket_timeout = socket_timeout
@@ -878,10 +1304,14 @@ class AsyncRedisLogShipper:
             try:
                 self._client = redis.from_url(
                     self.redis_url,
-                    decode_responses=True,
-                    socket_connect_timeout=self.socket_timeout,
-                    socket_timeout=self.socket_timeout,
-                    retry_on_timeout=False,
+                    **_redis_connect_kwargs(
+                        self.redis_url,
+                        self.redis_password,
+                        decode_responses=True,
+                        socket_connect_timeout=self.socket_timeout,
+                        socket_timeout=self.socket_timeout,
+                        retry_on_timeout=False,
+                    ),
                 )
             except Exception as exc:
                 self._warn_rate_limited(f"Redis client init failed (fail-open): {exc}")

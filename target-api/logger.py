@@ -3,7 +3,7 @@ import json
 import logging
 import time
 from typing import Any
-from urllib.parse import parse_qsl, quote_plus
+from urllib.parse import parse_qsl, quote_plus, urlsplit
 
 import redis.asyncio as redis
 
@@ -85,8 +85,10 @@ class AsyncRedisLogShipper:
         queue_maxsize: int = 1000,
         stream_maxlen: int = 10000,
         socket_timeout: float = 0.5,
+        redis_password: str | None = None,
     ) -> None:
         self.redis_url = redis_url
+        self.redis_password = redis_password
         self.stream_key = stream_key
         self.stream_maxlen = stream_maxlen
         self.socket_timeout = socket_timeout
@@ -104,13 +106,15 @@ class AsyncRedisLogShipper:
     async def start(self) -> None:
         self._stop_event.clear()
         try:
-            self._client = redis.from_url(
-                self.redis_url,
-                decode_responses=True,
-                socket_connect_timeout=self.socket_timeout,
-                socket_timeout=self.socket_timeout,
-                retry_on_timeout=False,
-            )
+            kwargs: dict[str, Any] = {
+                "decode_responses": True,
+                "socket_connect_timeout": self.socket_timeout,
+                "socket_timeout": self.socket_timeout,
+                "retry_on_timeout": False,
+            }
+            if self.redis_password and urlsplit(self.redis_url).password is None:
+                kwargs["password"] = self.redis_password
+            self._client = redis.from_url(self.redis_url, **kwargs)
         except Exception as exc:  # pragma: no cover - defensive init
             self._warn_rate_limited(f"Redis client init failed (fail-open): {exc}")
             self._client = None

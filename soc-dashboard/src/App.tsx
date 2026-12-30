@@ -303,6 +303,10 @@ export default function App() {
               attentionCount={aegis.counts.attention}
               health={aegis.stackHealth}
               selfTest={aegis.selfTest}
+              ledgerSummary={aegis.ledgerSummary}
+              policiesCount={aegis.policies.length}
+              customRulesCount={aegis.customRules.length}
+              webhookConfigured={Boolean(aegis.runtimeSettings?.webhook_url_configured)}
               isReadOnly={aegis.isReadOnly}
               busy={aegis.actionBusy}
               nowMs={aegis.nowMs}
@@ -312,6 +316,7 @@ export default function App() {
                 setLogFilter(filter);
                 setPage("logs");
               }}
+              onNavigate={(targetPage) => setPage(targetPage)}
               onRunSelfTest={aegis.runSelfTest}
             />
           )}
@@ -337,6 +342,7 @@ export default function App() {
               allowlist={aegis.allowlist}
               deceptions={aegis.deceptions}
               policies={aegis.policies}
+              customRules={aegis.customRules}
               canaries={aegis.canaries}
               cbCount={aegis.cbCount}
               cbLimit={aegis.cbLimit}
@@ -352,6 +358,8 @@ export default function App() {
               onEscalateDeceive={aegis.escalateDeceiveToBlock}
               onUpsertPolicy={aegis.upsertPolicy}
               onDeletePolicy={aegis.deletePolicy}
+              onCreateCustomRule={aegis.createCustomRule}
+              onDeleteCustomRule={aegis.deleteCustomRule}
               onAddCanary={aegis.addCanary}
               onDeleteCanary={aegis.deleteCanary}
               onSimulateAccess={aegis.simulateAccess}

@@ -18,13 +18,16 @@ from guard_middleware import (
     FailOpenAllowlistStore,
     FailOpenBlocklist,
     FailOpenCanaryStore,
+    FailOpenCustomRuleStore,
     FailOpenDeceptionStore,
     FailOpenPolicyStore,
+    FailOpenRouteRateLimiter,
     canonicalize_ip,
     is_trusted_proxy,
     mask_body_preview,
     normalize_and_validate_path,
     sanitize_auth_jwt_alg_none,
+    unwrap_ip_network,
 )
 
 logging.basicConfig(
@@ -157,12 +160,44 @@ def _parse_canary_paths(raw: str | None) -> frozenset[str]:
     return frozenset(p.strip() for p in raw.split(",") if p.strip())
 
 
+def _parse_whitelist_nets(
+    raw: str | list[str] | tuple[str, ...] | None,
+) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    if raw is None:
+        raw = os.getenv("WHITELIST_CIDRS", "127.0.0.0/8,::1/128,10.0.0.0/24")
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in items:
+        cidr = str(item).strip()
+        if not cidr:
+            continue
+        try:
+            nets.append(unwrap_ip_network(cidr))
+        except ValueError:
+            continue
+    return nets
+
+
+def _is_whitelisted_ip(
+    client_ip: str,
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> bool:
+    if not nets:
+        return False
+    try:
+        addr = ipaddress.ip_address(canonicalize_ip(client_ip))
+    except ValueError:
+        return False
+    return any(addr.version == net.version and addr in net for net in nets)
+
+
 def create_guard_app(
     *,
     upstream_url: str | None = None,
     upstream_timeout: float | None = None,
     upstream_transport: httpx.AsyncBaseTransport | None = None,
     redis_url: str | None = None,
+    redis_password: str | None = None,
     log_stream_key: str | None = None,
     log_queue_maxsize: int | None = None,
     log_stream_maxlen: int | None = None,
@@ -172,11 +207,16 @@ def create_guard_app(
     deceive_key: str | None = None,
     enable_deception: bool | None = None,
     route_policies_key: str | None = None,
+    custom_rules_key: str | None = None,
+    enable_custom_rules: bool | None = None,
+    enable_rate_limit: bool | None = None,
+    rate_limit_prefix: str | None = None,
     canary_paths_key: str | None = None,
     enable_tarpit: bool | None = None,
     tarpit_base_delay_ms: float | None = None,
     tarpit_max_delay_ms: float | None = None,
     trusted_proxy_cidrs: str | None = None,
+    whitelist_cidrs: str | list[str] | None = None,
     canary_paths: set[str] | frozenset[str] | None = None,
     max_body_bytes: int | None = None,
 ) -> FastAPI:
@@ -187,6 +227,9 @@ def create_guard_app(
         else float(os.getenv("UPSTREAM_TIMEOUT_SECONDS", "15.0"))
     )
     cfg_redis_url = redis_url or os.getenv("REDIS_URL", "redis://redis:6379/0")
+    cfg_redis_password = (
+        redis_password if redis_password is not None else os.getenv("REDIS_PASSWORD", "")
+    )
     cfg_stream_key = log_stream_key or os.getenv("LOG_STREAM_KEY", "soc:logs")
     cfg_queue_max = (
         log_queue_maxsize
@@ -208,6 +251,18 @@ def create_guard_app(
         enable_deception if enable_deception is not None else _env_bool("ENABLE_DECEPTION", True)
     )
     cfg_policies_key = route_policies_key or os.getenv("ROUTE_POLICIES_KEY", "soc:route_policies")
+    cfg_custom_rules_key = custom_rules_key or os.getenv("CUSTOM_RULES_KEY", "soc:custom_rules")
+    cfg_enable_custom_rules = (
+        enable_custom_rules
+        if enable_custom_rules is not None
+        else _env_bool("ENABLE_CUSTOM_RULES", True)
+    )
+    cfg_enable_rate_limit = (
+        enable_rate_limit
+        if enable_rate_limit is not None
+        else _env_bool("ENABLE_ROUTE_RATE_LIMIT", True)
+    )
+    cfg_rate_limit_prefix = rate_limit_prefix or os.getenv("RATE_LIMIT_PREFIX", "soc:rl")
     cfg_canary_key = canary_paths_key or os.getenv("CANARY_PATHS_KEY", "soc:canary_paths")
     cfg_enable_tarpit = (
         enable_tarpit if enable_tarpit is not None else _env_bool("ENABLE_TARPIT", True)
@@ -227,6 +282,7 @@ def create_guard_app(
         if trusted_proxy_cidrs is not None
         else os.getenv("TRUSTED_PROXY_CIDRS", "*")
     )
+    cfg_whitelist_nets = _parse_whitelist_nets(whitelist_cidrs)
     cfg_canary_paths = (
         frozenset(canary_paths)
         if canary_paths is not None
@@ -243,6 +299,7 @@ def create_guard_app(
         if getattr(app_instance.state, "shipper", None) is None:
             app_instance.state.shipper = AsyncRedisLogShipper(
                 redis_url=cfg_redis_url,
+                redis_password=cfg_redis_password,
                 stream_key=cfg_stream_key,
                 queue_maxsize=cfg_queue_max,
                 stream_maxlen=cfg_stream_max,
@@ -250,28 +307,47 @@ def create_guard_app(
         if getattr(app_instance.state, "blocklist", None) is None:
             app_instance.state.blocklist = FailOpenBlocklist(
                 redis_url=cfg_redis_url,
+                redis_password=cfg_redis_password,
                 blocklist_key=cfg_blocklist_key,
                 enabled=cfg_enable_blocklist,
             )
         if getattr(app_instance.state, "allowlist", None) is None:
             app_instance.state.allowlist = FailOpenAllowlistStore(
                 redis_url=cfg_redis_url,
+                redis_password=cfg_redis_password,
                 allowlist_key=cfg_allowlist_key,
             )
         if getattr(app_instance.state, "deception", None) is None:
             app_instance.state.deception = FailOpenDeceptionStore(
                 redis_url=cfg_redis_url,
+                redis_password=cfg_redis_password,
                 deceive_key=cfg_deceive_key,
                 enabled=cfg_enable_deception,
             )
         if getattr(app_instance.state, "policies", None) is None:
             app_instance.state.policies = FailOpenPolicyStore(
                 redis_url=cfg_redis_url,
+                redis_password=cfg_redis_password,
                 policies_key=cfg_policies_key,
+            )
+        if getattr(app_instance.state, "custom_rules", None) is None:
+            app_instance.state.custom_rules = FailOpenCustomRuleStore(
+                redis_url=cfg_redis_url,
+                redis_password=cfg_redis_password,
+                rules_key=cfg_custom_rules_key,
+                enabled=cfg_enable_custom_rules,
+            )
+        if getattr(app_instance.state, "rate_limiter", None) is None:
+            app_instance.state.rate_limiter = FailOpenRouteRateLimiter(
+                redis_url=cfg_redis_url,
+                redis_password=cfg_redis_password,
+                redis_prefix=cfg_rate_limit_prefix,
+                enabled=cfg_enable_rate_limit,
             )
         if getattr(app_instance.state, "canaries", None) is None:
             app_instance.state.canaries = FailOpenCanaryStore(
                 redis_url=cfg_redis_url,
+                redis_password=cfg_redis_password,
                 canary_key=cfg_canary_key,
                 base_paths=cfg_canary_paths,
             )
@@ -281,6 +357,7 @@ def create_guard_app(
                 base_delay_ms=cfg_tarpit_base,
                 max_delay_ms=cfg_tarpit_max,
                 redis_url=cfg_redis_url,
+                redis_password=cfg_redis_password,
             )
         http_client = httpx.AsyncClient(
             base_url=cfg_upstream_url,
@@ -295,6 +372,8 @@ def create_guard_app(
         await app_instance.state.blocklist.start()
         await app_instance.state.deception.start()
         await app_instance.state.policies.start()
+        await app_instance.state.custom_rules.start()
+        await app_instance.state.rate_limiter.start()
         await app_instance.state.canaries.start()
         await app_instance.state.tarpit.start()
         logger.info("guard-proxy ready (upstream=%s)", cfg_upstream_url)
@@ -304,6 +383,8 @@ def create_guard_app(
             await http_client.aclose()
             await app_instance.state.tarpit.stop()
             await app_instance.state.canaries.stop()
+            await app_instance.state.rate_limiter.stop()
+            await app_instance.state.custom_rules.stop()
             await app_instance.state.policies.stop()
             await app_instance.state.deception.stop()
             await app_instance.state.blocklist.stop()
@@ -312,11 +393,12 @@ def create_guard_app(
 
     guard_app = FastAPI(
         title="AEGIS Drop-In Guard Proxy",
-        version="0.1.0",
+        version="2.0.0",
         lifespan=lifespan,
     )
     guard_app.state.upstream_url = cfg_upstream_url
     guard_app.state.trusted_proxy_cidrs = cfg_trusted_proxies
+    guard_app.state.whitelist_nets = cfg_whitelist_nets
     guard_app.state.canary_paths = cfg_canary_paths
     guard_app.state.max_body_bytes = cfg_max_body_bytes
 
@@ -394,6 +476,8 @@ def create_guard_app(
         blocklist: FailOpenBlocklist = request.app.state.blocklist
         deception: FailOpenDeceptionStore = request.app.state.deception
         policies: FailOpenPolicyStore = request.app.state.policies
+        custom_rules: FailOpenCustomRuleStore = request.app.state.custom_rules
+        rate_limiter: FailOpenRouteRateLimiter = request.app.state.rate_limiter
         canaries: FailOpenCanaryStore = request.app.state.canaries
         tarpit: AdaptiveTarpit = request.app.state.tarpit
         shipper: AsyncRedisLogShipper = request.app.state.shipper
@@ -415,14 +499,49 @@ def create_guard_app(
             }
             shipper.enqueue_nowait(record)
 
-        # 0. Per-route protection policy (bypass / observe / strict / standard)
-        route_mode = await policies.match(path)
+        # 0. Per-route protection policy (bypass / observe / strict / standard + optional rate limit)
+        policy_detail = await policies.match_detail(path)
+        route_mode = str(policy_detail.get("mode", "standard"))
+        route_prefix = str(policy_detail.get("path_prefix", ""))
+        route_rpm = policy_detail.get("rate_limit_rpm")
+        route_burst = policy_detail.get("rate_limit_burst")
         if route_mode in ("observe", "strict"):
             captured_headers["x-route-policy"] = route_mode
 
-        # 0.5 Fail-Open Dynamic Allowlist (precedence before blocklist / tarpit / decoy / canary)
-        is_allowlisted = await allowlist.is_allowlisted(client_ip)
+        # 0.5 Fail-Open Allowlist (internal WHITELIST_CIDRS + dynamic soc:allowlist)
+        is_allowlisted = _is_whitelisted_ip(
+            client_ip, request.app.state.whitelist_nets
+        ) or await allowlist.is_allowlisted(client_ip)
         enforce = route_mode in ("standard", "strict") and not is_allowlisted
+
+        # 0.8 Custom Header / User-Agent / Method / Path Rules (after Allowlist & Route bypass)
+        if enforce:
+            matched_custom = await custom_rules.match(
+                method=request.method,
+                path=path,
+                headers=request.headers,
+            )
+            if matched_custom is not None:
+                rule_action = str(matched_custom.get("action", "")).lower()
+                rule_id = str(matched_custom.get("id", ""))
+                captured_headers["x-custom-rule"] = f"{rule_id}:{rule_action}"
+                if rule_action == "allow":
+                    enforce = False
+                elif rule_action == "block":
+                    resp = JSONResponse(
+                        status_code=403,
+                        content={"detail": "Blocked"},
+                        headers={"X-Request-ID": req_id},
+                    )
+                    _ship(403, len(resp.body))
+                    return resp
+                elif rule_action == "decoy":
+                    honey_token = f"htk-rule-{req_id[:8]}"
+                    resp = build_decoy_response(path, query_params, request.method, honey_token)
+                    resp.headers["X-Request-ID"] = req_id
+                    captured_headers["x-deception-sandbox"] = honey_token
+                    _ship(resp.status_code, len(resp.body))
+                    return resp
 
         # 1. Fail-Open Dynamic Blocklist (403 before touching upstream)
         if enforce and await blocklist.is_blocked(client_ip):
@@ -433,6 +552,24 @@ def create_guard_app(
             )
             _ship(403, len(resp.body))
             return resp
+
+        # 1.5 Fail-Open Per-Route Rate Limit (429 + Retry-After before touching upstream)
+        if enforce and route_rpm is not None and route_prefix:
+            rl_allowed, retry_after = await rate_limiter.check(
+                route_prefix, client_ip, int(route_rpm), route_burst
+            )
+            if not rl_allowed:
+                resp = JSONResponse(
+                    status_code=429,
+                    content={"detail": "Rate limit exceeded"},
+                    headers={
+                        "X-Request-ID": req_id,
+                        "Retry-After": str(retry_after),
+                    },
+                )
+                captured_headers["x-rate-limit"] = f"{route_prefix}:{route_rpm}"
+                _ship(429, len(resp.body))
+                return resp
 
         # 2. Adaptive Jittered Tarpit (0ms for clean IPs)
         if enforce:

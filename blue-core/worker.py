@@ -12,7 +12,7 @@ from qdrant_client import QdrantClient
 import redis.asyncio as redis
 from redis.exceptions import ResponseError
 
-from config import settings
+from config import redis_from_url_kwargs, settings
 from containment import AutoContainmentGuard, _DETERMINISTIC_EXPLOIT_TOKENS
 from ledger import IncidentLedger
 from llm.client import LlamaServerClient, LLMClientError
@@ -401,7 +401,14 @@ async def run_worker() -> None:
         except NotImplementedError:
             pass
 
-    client = redis.from_url(settings.redis_url, decode_responses=True)
+    client = redis.from_url(
+        settings.redis_url,
+        **redis_from_url_kwargs(
+            settings.redis_url,
+            settings.redis_password,
+            decode_responses=True,
+        ),
+    )
     tier1 = Tier1Filter(settings)
 
     retriever: ReadOnlyRAGRetriever | None = None

@@ -82,6 +82,7 @@ services:
       - target-api-data:/app/data
     environment:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       LOG_STREAM_KEY: ${LOG_STREAM_KEY:-soc:logs}
       DB_PATH: ${DB_PATH:-/app/data/customers.db}
       LOG_QUEUE_MAXSIZE: ${LOG_QUEUE_MAXSIZE:-1000}
@@ -123,6 +124,7 @@ services:
       UPSTREAM_URL: ${UPSTREAM_URL:-http://target-api:8000}
       UPSTREAM_TIMEOUT_SECONDS: ${UPSTREAM_TIMEOUT_SECONDS:-15.0}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       LOG_STREAM_KEY: ${LOG_STREAM_KEY:-soc:logs}
       LOG_QUEUE_MAXSIZE: ${LOG_QUEUE_MAXSIZE:-1000}
       LOG_STREAM_MAXLEN: ${LOG_STREAM_MAXLEN:-10000}
@@ -132,11 +134,13 @@ services:
       ENABLE_DECEPTION: ${ENABLE_DECEPTION:-true}
       DECEIVE_KEY: ${DECEIVE_KEY:-soc:deceive}
       ROUTE_POLICIES_KEY: ${ROUTE_POLICIES_KEY:-soc:route_policies}
+      CUSTOM_RULES_KEY: ${CUSTOM_RULES_KEY:-soc:custom_rules}
       CANARY_PATHS_KEY: ${CANARY_PATHS_KEY:-soc:canary_paths}
       ENABLE_TARPIT: ${ENABLE_TARPIT:-true}
       TARPIT_BASE_DELAY_MS: ${TARPIT_BASE_DELAY_MS:-250}
       TARPIT_MAX_DELAY_MS: ${TARPIT_MAX_DELAY_MS:-2500}
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-*}
+      WHITELIST_CIDRS: ${WHITELIST_CIDRS:-127.0.0.0/8,::1/128,10.0.0.0/24}
       GUARD_CANARY_PATHS: ${GUARD_CANARY_PATHS:-/api/v1/admin/export,/api/v1/debug/config,/api/v1/internal/backup}
     healthcheck:
       test:
@@ -166,6 +170,7 @@ services:
       - blue-core-data:/app/data
     environment:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       LOG_STREAM_KEY: ${LOG_STREAM_KEY:-soc:logs}
       TIER1_STREAM_KEY: ${TIER1_STREAM_KEY:-soc:tier1_events}
       ALERTS_STREAM_KEY: ${ALERTS_STREAM_KEY:-soc:alerts}
@@ -230,6 +235,7 @@ services:
       - blue-core-data:/app/data
     environment:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       LOG_STREAM_KEY: ${LOG_STREAM_KEY:-soc:logs}
       TIER1_STREAM_KEY: ${TIER1_STREAM_KEY:-soc:tier1_events}
       ALERTS_STREAM_KEY: ${ALERTS_STREAM_KEY:-soc:alerts}
@@ -249,6 +255,9 @@ services:
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-aegis-admin}
       ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:-}
+      VIEWER_USERNAME: ${VIEWER_USERNAME:-}
+      VIEWER_PASSWORD: ${VIEWER_PASSWORD:-}
+      VIEWER_PASSWORD_HASH: ${VIEWER_PASSWORD_HASH:-}
       SESSION_SECRET: ${SESSION_SECRET:-}
       WHITELIST_CIDRS: ${WHITELIST_CIDRS:-127.0.0.0/8,::1/128,10.0.0.0/24}
       SOC_API_KEY: ${SOC_API_KEY:-mini-soc-dev-key}
@@ -327,6 +336,7 @@ services:
       E2E_VIEWER_USERNAME: ${VIEWER_USERNAME:-}
       E2E_VIEWER_PASSWORD: ${VIEWER_PASSWORD:-}
       E2E_SOC_API_KEY: ${SOC_API_KEY:-mini-soc-dev-key}
+      E2E_EXPECT_LLM: ${E2E_EXPECT_LLM:-true}
     depends_on:
       soc-dashboard:
         condition: service_started

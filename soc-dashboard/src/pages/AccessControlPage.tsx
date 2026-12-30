@@ -5,19 +5,24 @@ import type {
   AllowlistEntry,
   BlocklistEntry,
   CanaryPathsResponse,
+  CustomRule,
+  CustomRuleAction,
+  CustomRuleField,
+  CustomRuleMatchType,
   DeceptionEntry,
   RoutePolicy,
   RoutePolicyMode,
 } from "../types";
 import { formatRelativeTime, getTtlInfo } from "../utils";
 
-type AccessTab = "blocked" | "allowlist" | "decoy" | "policies" | "canaries";
+type AccessTab = "blocked" | "allowlist" | "decoy" | "policies" | "rules" | "canaries";
 
 interface AccessControlPageProps {
   blocklist: BlocklistEntry[];
   allowlist: AllowlistEntry[];
   deceptions: DeceptionEntry[];
   policies: RoutePolicy[];
+  customRules: CustomRule[];
   canaries: CanaryPathsResponse | null;
   cbCount: number;
   cbLimit: number;
@@ -31,24 +36,50 @@ interface AccessControlPageProps {
   onRemoveAllowlist: (ip: string) => Promise<void>;
   onReleaseDeceive: (ip: string) => Promise<void>;
   onEscalateDeceive: (entry: DeceptionEntry) => Promise<void>;
-  onUpsertPolicy: (prefix: string, mode: RoutePolicyMode, note: string) => Promise<void>;
+  onUpsertPolicy: (
+    prefix: string,
+    mode: RoutePolicyMode,
+    note: string,
+    rateLimitRpm?: number | null
+  ) => Promise<void>;
   onDeletePolicy: (prefix: string) => Promise<void>;
+  onCreateCustomRule: (rule: {
+    name: string;
+    field: CustomRuleField;
+    header_name?: string;
+    match_type: CustomRuleMatchType;
+    pattern: string;
+    action: CustomRuleAction;
+    note?: string;
+  }) => Promise<string | null>;
+  onDeleteCustomRule: (ruleId: string) => Promise<void>;
   onAddCanary: (path: string) => Promise<void>;
   onDeleteCanary: (path: string) => Promise<void>;
   onSimulateAccess: (
     ip: string,
-    path: string
+    path: string,
+    method?: string,
+    userAgent?: string
   ) => Promise<{ data: AccessSimulateResult | null; error: string | null }>;
   onCopy: (key: string, text: string) => Promise<void>;
 }
 
 const SIM_BADGE: Record<AccessSimulateResult["decision"], string> = {
   ALLOW: "border-emerald-500/35 bg-emerald-500/10 text-emerald-300",
+  CUSTOM_RULE_ALLOW: "border-emerald-500/35 bg-emerald-500/10 text-emerald-300",
   PROTECTED: "border-zinc-700 bg-zinc-900 text-zinc-200",
   BYPASS: "border-sky-500/35 bg-sky-500/10 text-sky-300",
   CANARY: "border-amber-500/35 bg-amber-500/10 text-amber-300",
   DECOY: "border-violet-500/35 bg-violet-500/10 text-violet-300",
+  CUSTOM_RULE_DECOY: "border-violet-500/35 bg-violet-500/10 text-violet-300",
   BLOCK_403: "border-rose-500/35 bg-rose-500/10 text-rose-300",
+  CUSTOM_RULE_BLOCK_403: "border-rose-500/35 bg-rose-500/10 text-rose-300",
+};
+
+const CUSTOM_ACTION_BADGE: Record<CustomRuleAction, string> = {
+  allow: "border-emerald-500/35 bg-emerald-500/10 text-emerald-300",
+  block: "border-rose-500/35 bg-rose-500/10 text-rose-300",
+  decoy: "border-violet-500/35 bg-violet-500/10 text-violet-300",
 };
 
 const ROUTE_MODE_BADGE: Record<RoutePolicyMode, string> = {
@@ -63,6 +94,7 @@ export function AccessControlPage({
   allowlist,
   deceptions,
   policies,
+  customRules,
   canaries,
   cbCount,
   cbLimit,
@@ -78,6 +110,8 @@ export function AccessControlPage({
   onEscalateDeceive,
   onUpsertPolicy,
   onDeletePolicy,
+  onCreateCustomRule,
+  onDeleteCustomRule,
   onAddCanary,
   onDeleteCanary,
   onSimulateAccess,
@@ -91,13 +125,26 @@ export function AccessControlPage({
 
   const [simIp, setSimIp] = useState("");
   const [simPath, setSimPath] = useState("/api/v1/customers");
+  const [simMethod, setSimMethod] = useState("GET");
+  const [simUa, setSimUa] = useState("");
   const [simResult, setSimResult] = useState<AccessSimulateResult | null>(null);
   const [simError, setSimError] = useState<string | null>(null);
 
   const [prefixInput, setPrefixInput] = useState("");
   const [modeInput, setModeInput] = useState<RoutePolicyMode>("bypass");
+  const [rpmInput, setRpmInput] = useState("");
   const [noteInput, setNoteInput] = useState("");
+  const [policyError, setPolicyError] = useState<string | null>(null);
   const [canaryInput, setCanaryInput] = useState("");
+
+  const [crName, setCrName] = useState("");
+  const [crField, setCrField] = useState<CustomRuleField>("user_agent");
+  const [crHeaderName, setCrHeaderName] = useState("");
+  const [crMatchType, setCrMatchType] = useState<CustomRuleMatchType>("contains");
+  const [crPattern, setCrPattern] = useState("");
+  const [crAction, setCrAction] = useState<CustomRuleAction>("block");
+  const [crNote, setCrNote] = useState("");
+  const [crError, setCrError] = useState<string | null>(null);
 
   const runQuickRule = async (action: "block" | "allow" | "decoy") => {
     const ip = ipInput.trim();
@@ -128,12 +175,58 @@ export function AccessControlPage({
   const handleAddPolicy = async (e: FormEvent) => {
     e.preventDefault();
     const cleaned = prefixInput.trim();
-    if (!cleaned.startsWith("/")) return;
+    if (!cleaned.startsWith("/")) {
+      setPolicyError("Route prefix must start with '/'.");
+      return;
+    }
+    const trimmedRpm = rpmInput.trim();
+    const parsedRpm = trimmedRpm ? Number.parseInt(trimmedRpm, 10) : null;
+    if (trimmedRpm && (Number.isNaN(parsedRpm) || (parsedRpm ?? 0) < 1 || (parsedRpm ?? 0) > 10000)) {
+      setPolicyError("Rate limit must be an integer between 1 and 10000 req/min.");
+      return;
+    }
+    setPolicyError(null);
     setBusy(true);
     try {
-      await onUpsertPolicy(cleaned, modeInput, noteInput.trim());
+      await onUpsertPolicy(cleaned, modeInput, noteInput.trim(), parsedRpm);
       setPrefixInput("");
+      setRpmInput("");
       setNoteInput("");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddCustomRule = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!crName.trim() || !crPattern.trim()) {
+      setCrError("Rule name and pattern are required.");
+      return;
+    }
+    if (crField === "header" && !crHeaderName.trim()) {
+      setCrError("Header name is required when matching a header.");
+      return;
+    }
+    setCrError(null);
+    setBusy(true);
+    try {
+      const err = await onCreateCustomRule({
+        name: crName.trim(),
+        field: crField,
+        header_name: crField === "header" ? crHeaderName.trim() : "",
+        match_type: crMatchType,
+        pattern: crPattern.trim(),
+        action: crAction,
+        note: crNote.trim(),
+      });
+      if (err) {
+        setCrError(err);
+      } else {
+        setCrName("");
+        setCrHeaderName("");
+        setCrPattern("");
+        setCrNote("");
+      }
     } finally {
       setBusy(false);
     }
@@ -160,6 +253,7 @@ export function AccessControlPage({
     { key: "allowlist", label: "Allowlist", count: allowlist.length },
     { key: "decoy", label: "Decoy Sandbox", count: deceptions.length },
     { key: "policies", label: "Route Policies", count: policies.length },
+    { key: "rules", label: "Custom Rules", count: customRules.length },
     { key: "canaries", label: "Canary Traps", count: canaries?.count ?? 0 },
   ];
 
@@ -254,7 +348,9 @@ export function AccessControlPage({
             try {
               const { data, error } = await onSimulateAccess(
                 simIp.trim(),
-                simPath.trim() || "/api/v1/customers"
+                simPath.trim() || "/api/v1/customers",
+                simMethod,
+                simUa.trim()
               );
               if (error) {
                 setSimResult(null);
@@ -274,15 +370,37 @@ export function AccessControlPage({
             onChange={(e) => setSimIp(e.target.value)}
             placeholder="Client IP (e.g. 203.0.113.77)"
             aria-label="Simulate client IP"
-            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-white placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none sm:col-span-4"
+            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-white placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none sm:col-span-3"
           />
+          <select
+            value={simMethod}
+            onChange={(e) => setSimMethod(e.target.value)}
+            aria-label="Simulate HTTP method"
+            className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-2 font-mono text-xs text-white focus:border-zinc-600 focus:outline-none sm:col-span-2"
+          >
+            <option value="GET">GET</option>
+            <option value="POST">POST</option>
+            <option value="PUT">PUT</option>
+            <option value="PATCH">PATCH</option>
+            <option value="DELETE">DELETE</option>
+            <option value="HEAD">HEAD</option>
+            <option value="OPTIONS">OPTIONS</option>
+          </select>
           <input
             type="text"
             value={simPath}
             onChange={(e) => setSimPath(e.target.value)}
             placeholder="/api/v1/customers"
             aria-label="Simulate request path"
-            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-white placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none sm:col-span-6"
+            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-white placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none sm:col-span-3"
+          />
+          <input
+            type="text"
+            value={simUa}
+            onChange={(e) => setSimUa(e.target.value)}
+            placeholder="User-Agent (optional)"
+            aria-label="Simulate User-Agent"
+            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-white placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none sm:col-span-2"
           />
           <button
             type="submit"
@@ -309,8 +427,10 @@ export function AccessControlPage({
               </div>
               <p className="text-zinc-400">{simResult.explanation}</p>
             </div>
-            <span className="font-mono text-[10px] text-zinc-500">
-              route={simResult.route_mode} · auto={simResult.autopilot_mode}
+            <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
+              route={simResult.route_mode}
+              {simResult.rate_limit_rpm ? ` · rpm=${simResult.rate_limit_rpm}` : ""} · auto=
+              {simResult.autopilot_mode}
             </span>
           </div>
         )}
@@ -626,7 +746,7 @@ export function AccessControlPage({
               onChange={(e) => setPrefixInput(e.target.value)}
               placeholder="/webhooks/stripe"
               aria-label="Route prefix"
-              className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-white placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none disabled:opacity-45 sm:col-span-5"
+              className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-white placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none disabled:opacity-45 sm:col-span-3"
             />
             <select
               value={modeInput}
@@ -640,6 +760,17 @@ export function AccessControlPage({
               <option value="standard">standard</option>
               <option value="strict">strict</option>
             </select>
+            <input
+              type="number"
+              min={1}
+              max={10000}
+              value={rpmInput}
+              disabled={isReadOnly}
+              onChange={(e) => setRpmInput(e.target.value)}
+              placeholder="Rate limit (req/min)"
+              aria-label="Rate limit (req/min)"
+              className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-white placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none disabled:opacity-45 sm:col-span-2"
+            />
             <input
               type="text"
               value={noteInput}
@@ -657,6 +788,9 @@ export function AccessControlPage({
               <Plus className="h-3.5 w-3.5" />
               Add policy
             </button>
+            {policyError && (
+              <p className="text-xs text-rose-300 sm:col-span-12">{policyError}</p>
+            )}
           </form>
 
           <div className="overflow-x-auto">
@@ -665,6 +799,7 @@ export function AccessControlPage({
                 <tr>
                   <th className="px-4 py-2.5 font-medium">Path prefix</th>
                   <th className="px-3 py-2.5 font-medium">Mode</th>
+                  <th className="px-3 py-2.5 font-medium">Rate limit</th>
                   <th className="px-3 py-2.5 font-medium">Note</th>
                   <th className="px-4 py-2.5 text-right font-medium">Action</th>
                 </tr>
@@ -672,7 +807,7 @@ export function AccessControlPage({
               <tbody className="divide-y divide-zinc-800/70">
                 {policies.length === 0 ? (
                   <tr>
-                    <td colSpan={4} className="px-4 py-12 text-center text-zinc-500">
+                    <td colSpan={5} className="px-4 py-12 text-center text-zinc-500">
                       All routes inherit the default <strong className="text-zinc-300">standard</strong> policy.
                     </td>
                   </tr>
@@ -687,6 +822,9 @@ export function AccessControlPage({
                           {p.mode}
                         </span>
                       </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-zinc-300 tabular-nums">
+                        {p.rate_limit_rpm ? `${p.rate_limit_rpm} req/min` : "—"}
+                      </td>
                       <td className="px-3 py-2.5 text-zinc-400">{p.note || "—"}</td>
                       <td className="px-4 py-2.5 text-right">
                         <button
@@ -694,6 +832,172 @@ export function AccessControlPage({
                           onClick={() => onDeletePolicy(p.path_prefix)}
                           className="rounded border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:border-rose-500/40 hover:text-rose-200 disabled:opacity-40"
                           aria-label={`Delete policy ${p.path_prefix}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {tab === "rules" && (
+        <section className="panel overflow-hidden rounded-xl">
+          <form
+            onSubmit={handleAddCustomRule}
+            className="space-y-2 border-b border-zinc-800 p-4"
+          >
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+              <input
+                type="text"
+                value={crName}
+                disabled={isReadOnly}
+                onChange={(e) => {
+                  setCrName(e.target.value);
+                  if (crError) setCrError(null);
+                }}
+                placeholder="Rule name (e.g. Block sqlmap UA)"
+                aria-label="Custom rule name"
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none disabled:opacity-45 sm:col-span-3"
+              />
+              <select
+                value={crField}
+                disabled={isReadOnly}
+                onChange={(e) => setCrField(e.target.value as CustomRuleField)}
+                aria-label="Custom rule field"
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-2 font-mono text-xs text-white focus:border-zinc-600 focus:outline-none disabled:opacity-45 sm:col-span-2"
+              >
+                <option value="user_agent">User-Agent</option>
+                <option value="header">Header</option>
+                <option value="method">Method</option>
+                <option value="path">Path</option>
+              </select>
+              <select
+                value={crMatchType}
+                disabled={isReadOnly}
+                onChange={(e) => setCrMatchType(e.target.value as CustomRuleMatchType)}
+                aria-label="Custom rule match type"
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-2 font-mono text-xs text-white focus:border-zinc-600 focus:outline-none disabled:opacity-45 sm:col-span-2"
+              >
+                <option value="contains">contains</option>
+                <option value="exact">exact</option>
+                <option value="prefix">prefix</option>
+              </select>
+              <input
+                type="text"
+                value={crPattern}
+                disabled={isReadOnly}
+                onChange={(e) => {
+                  setCrPattern(e.target.value);
+                  if (crError) setCrError(null);
+                }}
+                placeholder={
+                  crField === "method"
+                    ? "DELETE"
+                    : crField === "path"
+                    ? "/api/v1/internal"
+                    : "sqlmap"
+                }
+                aria-label="Custom rule pattern"
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-white placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none disabled:opacity-45 sm:col-span-3"
+              />
+              <select
+                value={crAction}
+                disabled={isReadOnly}
+                onChange={(e) => setCrAction(e.target.value as CustomRuleAction)}
+                aria-label="Custom rule action"
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-2 font-mono text-xs text-white focus:border-zinc-600 focus:outline-none disabled:opacity-45 sm:col-span-2"
+              >
+                <option value="block">block (403)</option>
+                <option value="decoy">decoy</option>
+                <option value="allow">allow</option>
+              </select>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+              {crField === "header" && (
+                <input
+                  type="text"
+                  value={crHeaderName}
+                  disabled={isReadOnly}
+                  onChange={(e) => setCrHeaderName(e.target.value)}
+                  placeholder="Header name (e.g. x-scanner)"
+                  aria-label="Custom rule header name"
+                  className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-white placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none disabled:opacity-45 sm:col-span-4"
+                />
+              )}
+              <input
+                type="text"
+                value={crNote}
+                disabled={isReadOnly}
+                onChange={(e) => setCrNote(e.target.value)}
+                placeholder="Note (optional)"
+                aria-label="Custom rule note"
+                className={`rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none disabled:opacity-45 ${
+                  crField === "header" ? "sm:col-span-6" : "sm:col-span-10"
+                }`}
+              />
+              <button
+                type="submit"
+                disabled={busy || isReadOnly}
+                className="inline-flex items-center justify-center gap-1 rounded-lg bg-zinc-100 px-3 py-2 text-xs font-medium text-zinc-950 transition hover:bg-white disabled:opacity-40 sm:col-span-2"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add rule
+              </button>
+            </div>
+            {crError && <p className="text-xs text-rose-300">{crError}</p>}
+          </form>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-zinc-800 bg-zinc-950/60 text-[11px] text-zinc-500">
+                <tr>
+                  <th className="px-4 py-2.5 font-medium">Name</th>
+                  <th className="px-3 py-2.5 font-medium">Condition</th>
+                  <th className="px-3 py-2.5 font-medium">Action</th>
+                  <th className="px-3 py-2.5 font-medium">Note</th>
+                  <th className="px-4 py-2.5 text-right font-medium">Delete</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-800/70">
+                {customRules.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-12 text-center text-zinc-500">
+                      No custom header, User-Agent, method, or path rules configured.
+                    </td>
+                  </tr>
+                ) : (
+                  customRules.map((r) => (
+                    <tr key={r.id} className="hover:bg-zinc-900/50">
+                      <td className="whitespace-nowrap px-4 py-2.5 font-medium text-white">
+                        {r.name}
+                        <span className="ml-2 font-mono text-[10px] text-zinc-500">{r.id}</span>
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-[11px] text-zinc-300">
+                        {r.field === "header" ? `header:${r.header_name}` : r.field}{" "}
+                        <span className="text-zinc-500">{r.match_type}</span>{" "}
+                        <span className="text-zinc-100">{r.pattern}</span>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5">
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${CUSTOM_ACTION_BADGE[r.action]}`}
+                        >
+                          {r.action}
+                        </span>
+                      </td>
+                      <td className="max-w-[220px] truncate px-3 py-2.5 text-zinc-400">
+                        {r.note || "—"}
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        <button
+                          disabled={isReadOnly}
+                          onClick={() => onDeleteCustomRule(r.id)}
+                          className="rounded border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:border-rose-500/40 hover:text-rose-200 disabled:opacity-40"
+                          aria-label={`Delete custom rule ${r.name}`}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>

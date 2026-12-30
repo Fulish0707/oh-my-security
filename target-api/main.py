@@ -27,6 +27,7 @@ logger = logging.getLogger("target-api.main")
 
 DB_PATH = os.getenv("DB_PATH", "/app/data/customers.db")
 REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
+REDIS_PASSWORD = os.getenv("REDIS_PASSWORD", "")
 LOG_STREAM_KEY = os.getenv("LOG_STREAM_KEY", "soc:logs")
 LOG_QUEUE_MAXSIZE = int(os.getenv("LOG_QUEUE_MAXSIZE", "1000"))
 LOG_STREAM_MAXLEN = int(os.getenv("LOG_STREAM_MAXLEN", "10000"))
@@ -157,6 +158,7 @@ def _resolve_client_ip(request: Request) -> str:
 async def lifespan(app: FastAPI):
     db_path = getattr(app.state, "db_path", DB_PATH)
     redis_url = getattr(app.state, "redis_url", REDIS_URL)
+    redis_password = getattr(app.state, "redis_password", REDIS_PASSWORD)
     stream_key = getattr(app.state, "log_stream_key", LOG_STREAM_KEY)
     blocklist_key = getattr(app.state, "blocklist_key", BLOCKLIST_KEY)
     enable_blocklist = getattr(app.state, "enable_blocklist", ENABLE_BLOCKLIST)
@@ -164,12 +166,14 @@ async def lifespan(app: FastAPI):
     init_db(db_path)
     shipper = AsyncRedisLogShipper(
         redis_url=redis_url,
+        redis_password=redis_password,
         stream_key=stream_key,
         queue_maxsize=LOG_QUEUE_MAXSIZE,
         stream_maxlen=LOG_STREAM_MAXLEN,
     )
     blocklist = FailOpenBlocklist(
         redis_url=redis_url,
+        redis_password=redis_password,
         blocklist_key=blocklist_key,
         enabled=enable_blocklist,
     )
@@ -182,6 +186,7 @@ async def lifespan(app: FastAPI):
             base_delay_ms=TARPIT_BASE_DELAY_MS,
             max_delay_ms=TARPIT_MAX_DELAY_MS,
             redis_url=redis_url,
+            redis_password=redis_password,
         )
     await shipper.start()
     await blocklist.start()

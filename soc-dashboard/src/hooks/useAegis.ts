@@ -10,6 +10,10 @@ import type {
   CanaryPathsResponse,
   ConfigImportResult,
   CreatedApiToken,
+  CustomRule,
+  CustomRuleAction,
+  CustomRuleField,
+  CustomRuleMatchType,
   DeceptionEntry,
   LedgerEntry,
   LedgerSummary,
@@ -56,6 +60,7 @@ export function useAegis() {
   const [allowlist, setAllowlist] = useState<AllowlistEntry[]>([]);
   const [deceptions, setDeceptions] = useState<DeceptionEntry[]>([]);
   const [policies, setPolicies] = useState<RoutePolicy[]>([]);
+  const [customRules, setCustomRules] = useState<CustomRule[]>([]);
   const [canaries, setCanaries] = useState<CanaryPathsResponse | null>(null);
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null);
   const [stackHealth, setStackHealth] = useState<StackHealth | null>(null);
@@ -106,7 +111,7 @@ export function useAegis() {
   const refreshRest = useCallback(async () => {
     setRefreshing(true);
     try {
-      const [mRes, aRes, bRes, lRes, alRes, dRes, pRes, cRes, sRes, hRes, rRes] =
+      const [mRes, aRes, bRes, lRes, alRes, dRes, pRes, crRes, cRes, sRes, hRes, rRes] =
         await Promise.all([
           fetch("/api/metrics"),
           fetch("/api/alerts?limit=100"),
@@ -115,6 +120,7 @@ export function useAegis() {
           fetch("/api/allowlist"),
           fetch("/api/deceive"),
           fetch("/api/policies"),
+          fetch("/api/rules"),
           fetch("/api/canaries"),
           fetch("/api/settings"),
           fetch("/api/health/stack"),
@@ -132,6 +138,7 @@ export function useAegis() {
       if (alRes.ok) setAllowlist((await alRes.json()).items ?? []);
       if (dRes.ok) setDeceptions((await dRes.json()).items ?? []);
       if (pRes.ok) setPolicies((await pRes.json()).items ?? []);
+      if (crRes.ok) setCustomRules((await crRes.json()).items ?? []);
       if (cRes.ok) setCanaries(await cRes.json());
       if (sRes.ok) setRuntimeSettings(await sRes.json());
       if (hRes.ok) setStackHealth(await hRes.json());
@@ -574,11 +581,21 @@ export function useAegis() {
   }, [refreshRest, showToast]);
 
   const upsertPolicy = useCallback(
-    async (path_prefix: string, mode: RoutePolicyMode, note: string) => {
+    async (
+      path_prefix: string,
+      mode: RoutePolicyMode,
+      note: string,
+      rate_limit_rpm?: number | null
+    ) => {
       const res = await fetch("/api/policies", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path_prefix, mode, note }),
+        body: JSON.stringify({
+          path_prefix,
+          mode,
+          note,
+          rate_limit_rpm: rate_limit_rpm ?? null,
+        }),
       });
       if (res.ok) {
         showToast("ok", `Policy saved: ${path_prefix} → ${mode}`);
@@ -601,6 +618,69 @@ export function useAegis() {
         refreshRest();
       } else {
         showToast("err", "Failed to delete policy");
+      }
+    },
+    [refreshRest, showToast]
+  );
+
+  const createCustomRule = useCallback(
+    async (rule: {
+      name: string;
+      field: CustomRuleField;
+      header_name?: string;
+      match_type: CustomRuleMatchType;
+      pattern: string;
+      action: CustomRuleAction;
+      note?: string;
+    }): Promise<string | null> => {
+      try {
+        const res = await fetch("/api/rules", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: rule.name,
+            field: rule.field,
+            header_name: rule.header_name ?? "",
+            match_type: rule.match_type,
+            pattern: rule.pattern,
+            action: rule.action,
+            enabled: true,
+            note: rule.note ?? "",
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = String(data.detail ?? "Failed to create custom rule");
+          showToast("err", msg);
+          return msg;
+        }
+        showToast("ok", `Rule added: ${rule.name} (${rule.action})`);
+        refreshRest();
+        return null;
+      } catch {
+        const msg = "Network error creating custom rule";
+        showToast("err", msg);
+        return msg;
+      }
+    },
+    [refreshRest, showToast]
+  );
+
+  const deleteCustomRule = useCallback(
+    async (ruleId: string) => {
+      try {
+        const res = await fetch(`/api/rules/${encodeURIComponent(ruleId)}`, {
+          method: "DELETE",
+        });
+        if (res.ok) {
+          showToast("ok", `Deleted custom rule ${ruleId}`);
+          refreshRest();
+        } else {
+          const data = await res.json().catch(() => ({}));
+          showToast("err", String(data.detail ?? "Failed to delete rule"));
+        }
+      } catch {
+        showToast("err", "Network error deleting custom rule");
       }
     },
     [refreshRest, showToast]
@@ -829,13 +909,20 @@ export function useAegis() {
   const simulateAccess = useCallback(
     async (
       clientIp: string,
-      path: string
+      path: string,
+      method?: string,
+      userAgent?: string
     ): Promise<{ data: AccessSimulateResult | null; error: string | null }> => {
       try {
         const res = await fetch("/api/access/simulate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ client_ip: clientIp, path }),
+          body: JSON.stringify({
+            client_ip: clientIp,
+            path,
+            method: method || "GET",
+            user_agent: userAgent || "",
+          }),
         });
         const data = await res.json();
         if (!res.ok) {
@@ -866,7 +953,7 @@ export function useAegis() {
           return { ok: false, detail: msg };
         }
         const r = (data as ConfigImportResult).restored;
-        const msg = `Restored policies=${r.policies}, canaries=${r.canaries}, allowlist=${r.allowlist}, blocklist=${r.blocklist}`;
+        const msg = `Restored policies=${r.policies}, rules=${r.custom_rules ?? 0}, canaries=${r.canaries}, allowlist=${r.allowlist}, blocklist=${r.blocklist}`;
         showToast("ok", "Configuration imported");
         refreshRest();
         return { ok: true, detail: msg };
@@ -895,6 +982,7 @@ export function useAegis() {
     ledgerItems,
     ledgerSummary,
     policies,
+    customRules,
     canaries,
     runtimeSettings,
     stackHealth,
@@ -927,6 +1015,8 @@ export function useAegis() {
     clearDlq,
     upsertPolicy,
     deletePolicy,
+    createCustomRule,
+    deleteCustomRule,
     addCanary,
     deleteCanary,
     saveSettings,

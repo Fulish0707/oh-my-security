@@ -1,15 +1,20 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Circle,
   FlaskConical,
   ShieldAlert,
   ShieldCheck,
+  X,
   XCircle,
 } from "lucide-react";
 import type {
   AlertItem,
   AutopilotMode,
+  LedgerSummary,
   Metrics,
   SelfTestResult,
   StackHealth,
@@ -28,12 +33,17 @@ interface OverviewPageProps {
   attentionCount: number;
   health: StackHealth | null;
   selfTest: SelfTestResult | null;
+  ledgerSummary: LedgerSummary;
+  policiesCount: number;
+  customRulesCount: number;
+  webhookConfigured: boolean;
   isReadOnly: boolean;
   busy: boolean;
   nowMs: number;
   onSetAutopilotMode: (mode: AutopilotMode) => Promise<void>;
   onSelectAlert: (alert: AlertItem) => void;
   onOpenLogs: (filter?: "all" | "attention") => void;
+  onNavigate: (page: "access" | "settings") => void;
   onRunSelfTest: () => Promise<SelfTestResult | null>;
 }
 
@@ -78,15 +88,96 @@ export function OverviewPage({
   attentionCount,
   health,
   selfTest,
+  ledgerSummary,
+  policiesCount,
+  customRulesCount,
+  webhookConfigured,
   isReadOnly,
   busy,
   nowMs,
   onSetAutopilotMode,
   onSelectAlert,
   onOpenLogs,
+  onNavigate,
   onRunSelfTest,
 }: OverviewPageProps) {
   const status = STATUS_META[protectionStatus];
+  const [checklistOpen, setChecklistOpen] = useState(true);
+  const [checklistDismissed, setChecklistDismissed] = useState(() => {
+    try {
+      return window.localStorage.getItem("aegis_hardening_dismissed") === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  const checklistItems = useMemo(
+    () => [
+      {
+        id: "password",
+        label: "Rotate default admin password",
+        done: health !== null && !health.using_default_password,
+        actionLabel: "Settings",
+        onAction: () => onNavigate("settings"),
+        disabled: false,
+      },
+      {
+        id: "selftest",
+        label: "Run 4-point defense self-test",
+        done: Boolean(selfTest?.all_passed) || (ledgerSummary.SELF_TEST ?? 0) > 0,
+        actionLabel: busy ? "Running…" : "Run now",
+        onAction: () => {
+          void onRunSelfTest();
+        },
+        disabled: busy || isReadOnly,
+      },
+      {
+        id: "autopilot",
+        label: "Verify autonomous protection active",
+        done: autopilotMode !== "observe",
+        actionLabel: "Enable Guarded",
+        onAction: () => {
+          void onSetAutopilotMode("guarded_auto");
+        },
+        disabled: isReadOnly,
+      },
+      {
+        id: "policy_or_webhook",
+        label: "Configure custom access policy or webhook",
+        done: policiesCount > 0 || customRulesCount > 0 || webhookConfigured,
+        actionLabel: "Access Control",
+        onAction: () => onNavigate("access"),
+        secondaryLabel: "Webhook",
+        onSecondary: () => onNavigate("settings"),
+        disabled: false,
+      },
+    ],
+    [
+      autopilotMode,
+      busy,
+      customRulesCount,
+      health,
+      isReadOnly,
+      ledgerSummary.SELF_TEST,
+      onNavigate,
+      onRunSelfTest,
+      onSetAutopilotMode,
+      policiesCount,
+      selfTest?.all_passed,
+      webhookConfigured,
+    ]
+  );
+
+  const checklistDoneCount = checklistItems.filter((item) => item.done).length;
+
+  const dismissChecklist = () => {
+    setChecklistDismissed(true);
+    try {
+      window.localStorage.setItem("aegis_hardening_dismissed", "1");
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const priorityEvents = useMemo(() => {
     const copy = [...alerts];
@@ -173,6 +264,98 @@ export function OverviewPage({
           </div>
         )}
       </section>
+
+      {/* First-Run Hardening Checklist */}
+      {!checklistDismissed && (
+        <section className="panel rounded-xl">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+            <button
+              type="button"
+              onClick={() => setChecklistOpen((v) => !v)}
+              className="flex items-center gap-2 text-left"
+              aria-expanded={checklistOpen}
+            >
+              {checklistOpen ? (
+                <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+              )}
+              <h3 className="text-xs font-semibold text-white">Hardening checklist</h3>
+              <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 tabular-nums">
+                {checklistDoneCount} / {checklistItems.length} complete
+              </span>
+            </button>
+
+            <div className="flex items-center gap-2.5">
+              <div className="hidden h-1.5 w-24 overflow-hidden rounded-full bg-zinc-800 sm:block">
+                <div
+                  className={`h-full transition-all ${
+                    checklistDoneCount === checklistItems.length
+                      ? "bg-emerald-400"
+                      : "bg-zinc-200"
+                  }`}
+                  style={{
+                    width: `${Math.round((checklistDoneCount / checklistItems.length) * 100)}%`,
+                  }}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={dismissChecklist}
+                className="rounded p-1 text-zinc-500 transition hover:bg-zinc-900 hover:text-zinc-200"
+                title="Dismiss hardening checklist"
+                aria-label="Dismiss hardening checklist"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {checklistOpen && (
+            <ul className="divide-y divide-zinc-800/70 border-t border-zinc-800">
+              {checklistItems.map((item) => (
+                <li
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
+                >
+                  <span className="flex items-center gap-2">
+                    {item.done ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                    ) : (
+                      <Circle className="h-3.5 w-3.5 shrink-0 text-zinc-600" />
+                    )}
+                    <span className={item.done ? "text-zinc-400 line-through" : "text-zinc-200"}>
+                      {item.label}
+                    </span>
+                  </span>
+
+                  {!item.done && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={item.disabled}
+                        onClick={item.onAction}
+                        className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-500 hover:text-white disabled:opacity-40"
+                      >
+                        {item.actionLabel}
+                      </button>
+                      {"secondaryLabel" in item && item.secondaryLabel && item.onSecondary && (
+                        <button
+                          type="button"
+                          onClick={item.onSecondary}
+                          className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-[11px] text-zinc-400 transition hover:border-zinc-600 hover:text-zinc-200"
+                        >
+                          {item.secondaryLabel}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
 
       {/* 4-Card KPI Strip */}
       <section className="grid grid-cols-2 gap-3 lg:grid-cols-4">

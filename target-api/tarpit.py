@@ -3,6 +3,8 @@ from collections import OrderedDict, deque
 import logging
 import random
 import time
+from typing import Any
+from urllib.parse import urlsplit
 
 import redis.asyncio as redis
 
@@ -27,6 +29,7 @@ class AdaptiveTarpit:
         redis_url: str | None = None,
         redis_prefix: str = "soc:tarpit",
         lookup_timeout: float = 0.1,
+        redis_password: str | None = None,
     ) -> None:
         self.enabled = enabled
         self.base_delay_ms = base_delay_ms
@@ -34,6 +37,7 @@ class AdaptiveTarpit:
         self.window_seconds = window_seconds
         self.max_tracked_ips = max_tracked_ips
         self.redis_url = redis_url
+        self.redis_password = redis_password
         self.redis_prefix = redis_prefix
         self.lookup_timeout = lookup_timeout
 
@@ -52,13 +56,15 @@ class AdaptiveTarpit:
         if not self.enabled or not self.redis_url:
             return
         try:
-            self._client = redis.from_url(
-                self.redis_url,
-                decode_responses=True,
-                socket_connect_timeout=self.lookup_timeout,
-                socket_timeout=self.lookup_timeout,
-                retry_on_timeout=False,
-            )
+            kwargs: dict[str, Any] = {
+                "decode_responses": True,
+                "socket_connect_timeout": self.lookup_timeout,
+                "socket_timeout": self.lookup_timeout,
+                "retry_on_timeout": False,
+            }
+            if self.redis_password and urlsplit(self.redis_url).password is None:
+                kwargs["password"] = self.redis_password
+            self._client = redis.from_url(self.redis_url, **kwargs)
         except Exception as exc:
             self._warn_rate_limited(f"Tarpit Redis init failed (fail-open): {exc}")
             self._client = None
