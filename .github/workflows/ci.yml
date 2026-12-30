@@ -1,0 +1,32 @@
+name: Mini-SOC CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  docker-tests-and-benchmarks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build test/benchmark image
+        run: docker compose --profile benchmark build benchmark
+
+      - name: Run pytest suite
+        run: docker compose --profile benchmark run --rm benchmark pytest -q /app/tests
+
+      - name: Run 660-event offline benchmark
+        run: docker compose --profile benchmark run --rm benchmark python /app/benchmarks/eval.py --mode offline
+
+      - name: Run adversarial gauntlets & red-team audit
+        run: |
+          docker compose --profile benchmark run --rm benchmark python /app/benchmarks/attack_100_rounds.py
+          docker compose --profile benchmark run --rm benchmark python /app/benchmarks/redteam_breaker.py
+          docker compose --profile benchmark run --rm benchmark python /app/benchmarks/redteam_breaker_r2.py
+          docker compose --profile benchmark run --rm benchmark python /app/benchmarks/redteam_breaker_r3.py
+          docker compose --profile benchmark run --rm benchmark python /app/benchmarks/redteam_breaker_r4.py
+          docker compose --profile benchmark run --rm benchmark python /app/benchmarks/adaptive_soc_eval.py --mode offline
+          docker compose --profile benchmark run --rm benchmark python /app/benchmarks/redteam_audit.py

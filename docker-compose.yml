@@ -1,0 +1,340 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - mini-soc-net
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrant-data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - mini-soc-net
+    restart: unless-stopped
+
+  llama-server:
+    profiles: ["llm"]
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./models:/models:ro
+    command:
+      [
+        "--model",
+        "/models/${LLAMA_MODEL_FILE:-Foundation-Sec-8B-Instruct.i1-Q5_K_M.gguf}",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8080",
+        "--ctx-size",
+        "4096",
+        "--parallel",
+        "2",
+        "--n-gpu-layers",
+        "99",
+        "--flash-attn",
+        "on",
+        "--cache-reuse",
+        "256",
+      ]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: ["gpu"]
+    networks:
+      - mini-soc-net
+    restart: unless-stopped
+
+  target-api:
+    build:
+      context: ./target-api
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "8000:8000"
+    volumes:
+      - target-api-data:/app/data
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      LOG_STREAM_KEY: ${LOG_STREAM_KEY:-soc:logs}
+      DB_PATH: ${DB_PATH:-/app/data/customers.db}
+      LOG_QUEUE_MAXSIZE: ${LOG_QUEUE_MAXSIZE:-1000}
+      LOG_STREAM_MAXLEN: ${LOG_STREAM_MAXLEN:-10000}
+      BLOCKLIST_KEY: ${BLOCKLIST_KEY:-soc:blocklist}
+      ALLOWLIST_KEY: ${ALLOWLIST_KEY:-soc:allowlist}
+      ENABLE_BLOCKLIST: ${ENABLE_BLOCKLIST:-true}
+      ENABLE_DECEPTION: ${ENABLE_DECEPTION:-true}
+      DECEIVE_KEY: ${DECEIVE_KEY:-soc:deceive}
+      ROUTE_POLICIES_KEY: ${ROUTE_POLICIES_KEY:-soc:route_policies}
+      CANARY_PATHS_KEY: ${CANARY_PATHS_KEY:-soc:canary_paths}
+      ENABLE_TARPIT: ${ENABLE_TARPIT:-true}
+      TARPIT_BASE_DELAY_MS: ${TARPIT_BASE_DELAY_MS:-250}
+      TARPIT_MAX_DELAY_MS: ${TARPIT_MAX_DELAY_MS:-2500}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-*}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - mini-soc-net
+    restart: unless-stopped
+
+  guard-proxy:
+    build:
+      context: ./guard-proxy
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${GUARD_PROXY_PORT:-8088}:8080"
+    environment:
+      UPSTREAM_URL: ${UPSTREAM_URL:-http://target-api:8000}
+      UPSTREAM_TIMEOUT_SECONDS: ${UPSTREAM_TIMEOUT_SECONDS:-15.0}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      LOG_STREAM_KEY: ${LOG_STREAM_KEY:-soc:logs}
+      LOG_QUEUE_MAXSIZE: ${LOG_QUEUE_MAXSIZE:-1000}
+      LOG_STREAM_MAXLEN: ${LOG_STREAM_MAXLEN:-10000}
+      BLOCKLIST_KEY: ${BLOCKLIST_KEY:-soc:blocklist}
+      ALLOWLIST_KEY: ${ALLOWLIST_KEY:-soc:allowlist}
+      ENABLE_BLOCKLIST: ${ENABLE_BLOCKLIST:-true}
+      ENABLE_DECEPTION: ${ENABLE_DECEPTION:-true}
+      DECEIVE_KEY: ${DECEIVE_KEY:-soc:deceive}
+      ROUTE_POLICIES_KEY: ${ROUTE_POLICIES_KEY:-soc:route_policies}
+      CANARY_PATHS_KEY: ${CANARY_PATHS_KEY:-soc:canary_paths}
+      ENABLE_TARPIT: ${ENABLE_TARPIT:-true}
+      TARPIT_BASE_DELAY_MS: ${TARPIT_BASE_DELAY_MS:-250}
+      TARPIT_MAX_DELAY_MS: ${TARPIT_MAX_DELAY_MS:-2500}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-*}
+      GUARD_CANARY_PATHS: ${GUARD_CANARY_PATHS:-/api/v1/admin/export,/api/v1/debug/config,/api/v1/internal/backup}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8080/guard/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    depends_on:
+      target-api:
+        condition: service_healthy
+    networks:
+      - mini-soc-net
+    restart: unless-stopped
+
+  blue-core:
+    build:
+      context: ./blue-core
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - fastembed-cache:/app/.cache
+      - blue-core-data:/app/data
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      LOG_STREAM_KEY: ${LOG_STREAM_KEY:-soc:logs}
+      TIER1_STREAM_KEY: ${TIER1_STREAM_KEY:-soc:tier1_events}
+      ALERTS_STREAM_KEY: ${ALERTS_STREAM_KEY:-soc:alerts}
+      DLQ_STREAM_KEY: ${DLQ_STREAM_KEY:-soc:dlq}
+      BLOCKLIST_KEY: ${BLOCKLIST_KEY:-soc:blocklist}
+      CONSUMER_GROUP: ${CONSUMER_GROUP:-blue-core-group}
+      CONSUMER_NAME: ${CONSUMER_NAME:-worker-1}
+      TIER1_STREAM_MAXLEN: ${TIER1_STREAM_MAXLEN:-5000}
+      ALERTS_STREAM_MAXLEN: ${ALERTS_STREAM_MAXLEN:-5000}
+      DLQ_STREAM_MAXLEN: ${DLQ_STREAM_MAXLEN:-1000}
+      PII_RESPONSE_BYTES_THRESHOLD: ${PII_RESPONSE_BYTES_THRESHOLD:-4096}
+      CUMULATIVE_PII_BYTES_5M_THRESHOLD: ${CUMULATIVE_PII_BYTES_5M_THRESHOLD:-20000}
+      REQ_COUNT_1M_THRESHOLD: ${REQ_COUNT_1M_THRESHOLD:-30}
+      UNIQUE_OFFSETS_5M_THRESHOLD: ${UNIQUE_OFFSETS_5M_THRESHOLD:-5}
+      GLOBAL_UNIQUE_OFFSETS_5M_THRESHOLD: ${GLOBAL_UNIQUE_OFFSETS_5M_THRESHOLD:-6}
+      DEDUP_WINDOW_SECONDS: ${DEDUP_WINDOW_SECONDS:-5.0}
+      DEDUP_MAX_PER_WINDOW: ${DEDUP_MAX_PER_WINDOW:-2}
+      GLOBAL_DEDUP_WINDOW_SECONDS: ${GLOBAL_DEDUP_WINDOW_SECONDS:-5.0}
+      GLOBAL_DEDUP_MAX_PER_WINDOW: ${GLOBAL_DEDUP_MAX_PER_WINDOW:-8}
+      ENABLE_AUTO_CONTAINMENT: ${ENABLE_AUTO_CONTAINMENT:-true}
+      AUTO_CONTAINMENT_TTL_SECONDS: ${AUTO_CONTAINMENT_TTL_SECONDS:-300}
+      AUTO_CONTAINMENT_MAX_PER_5M: ${AUTO_CONTAINMENT_MAX_PER_5M:-10}
+      AUTOPILOT_MODE: ${AUTOPILOT_MODE:-guarded_auto}
+      AUTO_CONTAINMENT_TTL_LADDER: ${AUTO_CONTAINMENT_TTL_LADDER:-300,1800,21600,86400}
+      AUTO_TARPIT_STRIKES: ${AUTO_TARPIT_STRIKES:-2}
+      AUTO_TARPIT_TTL_SECONDS: ${AUTO_TARPIT_TTL_SECONDS:-120}
+      LEDGER_DB_PATH: ${LEDGER_DB_PATH:-/app/data/ledger.db}
+      ALLOWLIST_KEY: ${ALLOWLIST_KEY:-soc:allowlist}
+      ENABLE_DECEPTION: ${ENABLE_DECEPTION:-true}
+      DECEIVE_KEY: ${DECEIVE_KEY:-soc:deceive}
+      DECEIVE_TTL_SECONDS: ${DECEIVE_TTL_SECONDS:-600}
+      WEBHOOK_URL: ${WEBHOOK_URL:-}
+      WEBHOOK_COOLDOWN_SECONDS: ${WEBHOOK_COOLDOWN_SECONDS:-300}
+      ENABLE_P2_FAST_PATH: ${ENABLE_P2_FAST_PATH:-true}
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-security_knowledge}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      ENABLE_SEMANTIC_PI_GUARD: ${ENABLE_SEMANTIC_PI_GUARD:-true}
+      SEMANTIC_PI_THRESHOLD: ${SEMANTIC_PI_THRESHOLD:-0.74}
+      ENABLE_TIER2_TIER3: ${ENABLE_TIER2_TIER3:-true}
+      LLAMA_SERVER_URL: ${LLAMA_SERVER_URL:-http://llama-server:8080}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-15.0}
+      WHITELIST_CIDRS: ${WHITELIST_CIDRS:-127.0.0.0/8,::1/128,10.0.0.0/24}
+    depends_on:
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    networks:
+      - mini-soc-net
+    restart: unless-stopped
+
+  blue-core-api:
+    build:
+      context: ./blue-core
+    command: ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8001"]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8001:8001"
+    volumes:
+      - blue-core-data:/app/data
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      LOG_STREAM_KEY: ${LOG_STREAM_KEY:-soc:logs}
+      TIER1_STREAM_KEY: ${TIER1_STREAM_KEY:-soc:tier1_events}
+      ALERTS_STREAM_KEY: ${ALERTS_STREAM_KEY:-soc:alerts}
+      DLQ_STREAM_KEY: ${DLQ_STREAM_KEY:-soc:dlq}
+      BLOCKLIST_KEY: ${BLOCKLIST_KEY:-soc:blocklist}
+      AUTOPILOT_MODE: ${AUTOPILOT_MODE:-guarded_auto}
+      AUTO_CONTAINMENT_TTL_LADDER: ${AUTO_CONTAINMENT_TTL_LADDER:-300,1800,21600,86400}
+      AUTO_TARPIT_STRIKES: ${AUTO_TARPIT_STRIKES:-2}
+      LEDGER_DB_PATH: ${LEDGER_DB_PATH:-/app/data/ledger.db}
+      ALLOWLIST_KEY: ${ALLOWLIST_KEY:-soc:allowlist}
+      ALLOWLIST_META_KEY: ${ALLOWLIST_META_KEY:-soc:allowlist:meta}
+      DECEIVE_KEY: ${DECEIVE_KEY:-soc:deceive}
+      ROUTE_POLICIES_KEY: ${ROUTE_POLICIES_KEY:-soc:route_policies}
+      RUNTIME_SETTINGS_KEY: ${RUNTIME_SETTINGS_KEY:-soc:settings}
+      CANARY_PATHS_KEY: ${CANARY_PATHS_KEY:-soc:canary_paths}
+      GUARD_PROXY_URL: ${GUARD_PROXY_URL:-http://guard-proxy:8080}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-aegis-admin}
+      ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      WHITELIST_CIDRS: ${WHITELIST_CIDRS:-127.0.0.0/8,::1/128,10.0.0.0/24}
+      SOC_API_KEY: ${SOC_API_KEY:-mini-soc-dev-key}
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - mini-soc-net
+    restart: unless-stopped
+
+  soc-dashboard:
+    build:
+      context: ./soc-dashboard
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "3000:80"
+    depends_on:
+      blue-core-api:
+        condition: service_healthy
+    networks:
+      - mini-soc-net
+    restart: unless-stopped
+
+  red-agent:
+    build:
+      context: ./red-agent
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TARGET_URL: ${TARGET_URL:-http://target-api:8000}
+      RPS: ${RED_AGENT_RPS:-2.0}
+      RUN_COUNT: ${RED_AGENT_RUN_COUNT:-0}
+    depends_on:
+      target-api:
+        condition: service_healthy
+    networks:
+      - mini-soc-net
+    restart: unless-stopped
+
+  test-runner:
+    profiles: ["test"]
+    build:
+      context: .
+      dockerfile: tests/Dockerfile.test
+    volumes:
+      - fastembed-cache:/app/.cache
+    environment:
+      PYTHONPATH: /app/target-api:/app/blue-core:/app/red-agent:/app/guard-proxy:/app
+      FASTEMBED_CACHE_PATH: /app/.cache
+    command: ["pytest", "-v"]
+    networks:
+      - mini-soc-net
+
+  benchmark:
+    profiles: ["benchmark"]
+    build:
+      context: .
+      dockerfile: tests/Dockerfile.test
+    volumes:
+      - fastembed-cache:/app/.cache
+    environment:
+      PYTHONPATH: /app/target-api:/app/blue-core:/app/red-agent:/app/guard-proxy:/app
+      FASTEMBED_CACHE_PATH: /app/.cache
+    command: ["python", "/app/benchmarks/eval.py", "--mode", "offline"]
+    networks:
+      - mini-soc-net
+
+volumes:
+  target-api-data:
+  qdrant-data:
+  fastembed-cache:
+  blue-core-data:
+
+networks:
+  mini-soc-net:
+    driver: bridge

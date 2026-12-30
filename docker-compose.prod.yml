@@ -1,0 +1,239 @@
+# AEGIS Commercial v1.7 — Standalone Production Compose Stack
+# Excludes demo target-api and red-agent. Point UPSTREAM_URL at your real app.
+# Usage:
+#   UPSTREAM_URL=http://your-app:8080 REDIS_PASSWORD=... SOC_API_KEY=... ADMIN_PASSWORD=... SESSION_SECRET=... \
+#     docker compose -f docker-compose.prod.yml up -d --build
+
+services:
+  redis:
+    image: redis:7-alpine
+    command:
+      [
+        "redis-server",
+        "--maxmemory",
+        "512mb",
+        "--maxmemory-policy",
+        "noeviction",
+        "--appendonly",
+        "yes",
+        "--requirepass",
+        "${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}",
+      ]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}
+    volumes:
+      - redis-data:/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - aegis-net
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    volumes:
+      - qdrant-data:/qdrant/storage
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - aegis-net
+    restart: unless-stopped
+
+  llama-server:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    volumes:
+      - ./models:/models:ro
+    command:
+      [
+        "--model",
+        "/models/${LLAMA_MODEL_FILE:-Foundation-Sec-8B-Instruct.i1-Q5_K_M.gguf}",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8080",
+        "--ctx-size",
+        "4096",
+        "--parallel",
+        "2",
+        "--n-gpu-layers",
+        "99",
+        "--flash-attn",
+        "on",
+        "--cache-reuse",
+        "256",
+      ]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: ["gpu"]
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - aegis-net
+    restart: unless-stopped
+
+  guard-proxy:
+    build:
+      context: ./guard-proxy
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      UPSTREAM_URL: ${UPSTREAM_URL:?Set UPSTREAM_URL to your protected app}
+      UPSTREAM_TIMEOUT_SECONDS: ${UPSTREAM_TIMEOUT_SECONDS:-15.0}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}@redis:6379/0
+      ENABLE_BLOCKLIST: "true"
+      ALLOWLIST_KEY: soc:allowlist
+      ENABLE_DECEPTION: ${ENABLE_DECEPTION:-true}
+      DECEIVE_KEY: soc:deceive
+      ROUTE_POLICIES_KEY: soc:route_policies
+      ENABLE_TARPIT: ${ENABLE_TARPIT:-true}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-172.16.0.0/12,10.0.0.0/8}
+      GUARD_CANARY_PATHS: ${GUARD_CANARY_PATHS:-/api/v1/admin/export,/api/v1/debug/config,/api/v1/internal/backup}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8080/guard/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - aegis-net
+    restart: unless-stopped
+
+  blue-core:
+    build:
+      context: ./blue-core
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - fastembed-cache:/app/.cache
+      - blue-core-data:/app/data
+    environment:
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}@redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+      LLAMA_SERVER_URL: http://llama-server:8080
+      ENABLE_TIER2_TIER3: "true"
+      ENABLE_AUTO_CONTAINMENT: "true"
+      ENABLE_DECEPTION: ${ENABLE_DECEPTION:-true}
+      AUTOPILOT_MODE: ${AUTOPILOT_MODE:-guarded_auto}
+      WHITELIST_CIDRS: ${WHITELIST_CIDRS:-127.0.0.0/8,::1/128,10.0.0.0/24}
+      WEBHOOK_URL: ${WEBHOOK_URL:-}
+      LEDGER_DB_PATH: /app/data/ledger.db
+    depends_on:
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    networks:
+      - aegis-net
+    restart: unless-stopped
+
+  blue-core-api:
+    build:
+      context: ./blue-core
+    command: ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8001"]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - blue-core-data:/app/data
+    environment:
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}@redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+      LLAMA_SERVER_URL: http://llama-server:8080
+      GUARD_PROXY_URL: http://guard-proxy:8080
+      LEDGER_DB_PATH: /app/data/ledger.db
+      SOC_API_KEY: ${SOC_API_KEY:?Set strong SOC_API_KEY}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:-}
+      VIEWER_USERNAME: ${VIEWER_USERNAME:-}
+      VIEWER_PASSWORD: ${VIEWER_PASSWORD:-}
+      VIEWER_PASSWORD_HASH: ${VIEWER_PASSWORD_HASH:-}
+      SESSION_SECRET: ${SESSION_SECRET:?Set strong SESSION_SECRET}
+      WHITELIST_CIDRS: ${WHITELIST_CIDRS:-127.0.0.0/8,::1/128,10.0.0.0/24}
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-https://console.localhost}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - aegis-net
+    restart: unless-stopped
+
+  soc-dashboard:
+    build:
+      context: ./soc-dashboard
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      blue-core-api:
+        condition: service_healthy
+    networks:
+      - aegis-net
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:-localhost}
+      CONSOLE_DOMAIN: ${CONSOLE_DOMAIN:-console.localhost}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      guard-proxy:
+        condition: service_healthy
+      soc-dashboard:
+        condition: service_started
+    networks:
+      - aegis-net
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  qdrant-data:
+  fastembed-cache:
+  blue-core-data:
+  caddy-data:
+  caddy-config:
+
+networks:
+  aegis-net:
+    driver: bridge

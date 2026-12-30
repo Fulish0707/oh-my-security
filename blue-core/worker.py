@@ -1,0 +1,606 @@
+import asyncio
+from datetime import datetime, timezone
+import json
+import logging
+import signal
+import sys
+import time
+from typing import Any
+
+import httpx
+from qdrant_client import QdrantClient
+import redis.asyncio as redis
+from redis.exceptions import ResponseError
+
+from config import settings
+from containment import AutoContainmentGuard, _DETERMINISTIC_EXPLOIT_TOKENS
+from ledger import IncidentLedger
+from llm.client import LlamaServerClient, LLMClientError
+from models import RawLogEvent, SLMVerdict, Tier1Event
+from notifier import WebhookNotifier
+from rag.embedder import TextEmbedder
+from rag.loader import seed_knowledge_base
+from rag.retriever import ReadOnlyRAGRetriever
+from tier1_filter import Tier1Filter
+from url_safety import build_webhook_client, validate_webhook_url
+from validator import PolicyValidator
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+logger = logging.getLogger("blue-core.worker")
+
+
+async def ensure_consumer_group(client: redis.Redis) -> None:
+    try:
+        await client.xgroup_create(
+            name=settings.log_stream_key,
+            groupname=settings.consumer_group,
+            id="0",
+            mkstream=True,
+        )
+        logger.info(
+            "Created consumer group '%s' on stream '%s'",
+            settings.consumer_group,
+            settings.log_stream_key,
+        )
+    except ResponseError as exc:
+        if "BUSYGROUP" in str(exc):
+            logger.info(
+                "Consumer group '%s' already exists on '%s'",
+                settings.consumer_group,
+                settings.log_stream_key,
+            )
+        else:
+            raise
+
+
+def _init_rag_components() -> ReadOnlyRAGRetriever | None:
+    try:
+        qdrant = QdrantClient(url=settings.qdrant_url, timeout=10, check_compatibility=False)
+        embedder = TextEmbedder(model_name=settings.embedding_model)
+        seed_knowledge_base(qdrant, settings.qdrant_collection, embedder)
+        logger.info(
+            "Read-Only RAG ready (url=%s, collection=%s, model=%s, dim=%d)",
+            settings.qdrant_url,
+            settings.qdrant_collection,
+            settings.embedding_model,
+            embedder.dim,
+        )
+        return ReadOnlyRAGRetriever(qdrant, settings.qdrant_collection, embedder)
+    except Exception as exc:
+        logger.warning("RAG initialization failed (continuing without RAG context): %s", exc)
+        return None
+
+
+def _build_p2_fast_verdict(event: Tier1Event) -> SLMVerdict:
+    """Deterministic verdict for P2 high-rate floods to preserve GPU capacity for P0/P1."""
+    tok_set = set(event.features.suspicious_tokens)
+    if "cmd_injection" in tok_set:
+        mitre = "T1059"
+        attack_type = "OS Command Injection Flood (P2 Fast-Path)"
+    elif "jwt_alg_none_tamper" in tok_set:
+        mitre = "T1550"
+        attack_type = "JWT Tampering Flood (P2 Fast-Path)"
+    elif tok_set:
+        mitre = "T1190"
+        attack_type = "SQLi / Exploit Flood (P2 Fast-Path)"
+    else:
+        mitre = "T1110"
+        attack_type = "Rate Limit / Auth Flood (P2 Fast-Path)"
+    return SLMVerdict(
+        risk_score=85,
+        is_malicious=True,
+        attack_type=attack_type,
+        prompt_injection_detected=False,
+        mitre_attack_id=mitre,
+        evidence="P2 high-rate flood fast-pathed deterministically (GPU preserved for P0/P1).",
+        recommended_action="BLOCK_IP",
+        proposed_rule=f"deny {event.client_ip};",
+    )
+
+
+def _build_warmup_fallback_verdict(event: Tier1Event) -> SLMVerdict | None:
+    """Zero-blind-window deterministic verdict for high-confidence threats during GPU warmup."""
+    tok_set = set(event.features.suspicious_tokens)
+    reasons = event.tier1_reasons
+    if event.prompt_injection_detected:
+        return SLMVerdict(
+            risk_score=95,
+            is_malicious=True,
+            attack_type="Prompt Injection Attempt (Warmup Fallback)",
+            prompt_injection_detected=True,
+            mitre_attack_id="AML.T0051",
+            evidence="Deterministic Tier 1 prompt injection verdict during SLM warmup/outage.",
+            recommended_action="BLOCK_IP",
+            proposed_rule=f"deny {event.client_ip};",
+        )
+    if any(r.startswith("canary_trap_hit:") for r in reasons):
+        return SLMVerdict(
+            risk_score=90,
+            is_malicious=True,
+            attack_type="Canary / Honeypot Trap Triggered (Warmup Fallback)",
+            prompt_injection_detected=False,
+            mitre_attack_id="T1595",
+            evidence="Deterministic canary trap hit during SLM warmup/outage.",
+            recommended_action="BLOCK_IP",
+            proposed_rule=f"deny {event.client_ip};",
+        )
+    if any(r.startswith("bola_idor_cross_account:") for r in reasons):
+        return SLMVerdict(
+            risk_score=90,
+            is_malicious=True,
+            attack_type="BOLA / IDOR Cross-Account Access (Warmup Fallback)",
+            prompt_injection_detected=False,
+            mitre_attack_id="T1078",
+            evidence="Deterministic BOLA/IDOR cross-account mismatch during SLM warmup/outage.",
+            recommended_action="BLOCK_IP",
+            proposed_rule=f"deny {event.client_ip};",
+        )
+    if "cmd_injection" in tok_set:
+        return SLMVerdict(
+            risk_score=92,
+            is_malicious=True,
+            attack_type="OS Command Injection (Warmup Fallback)",
+            prompt_injection_detected=False,
+            mitre_attack_id="T1059",
+            evidence="Deterministic command injection signature during SLM warmup/outage.",
+            recommended_action="BLOCK_IP",
+            proposed_rule=f"deny {event.client_ip};",
+        )
+    if "jwt_alg_none_tamper" in tok_set:
+        return SLMVerdict(
+            risk_score=90,
+            is_malicious=True,
+            attack_type="JWT alg:none Tampering (Warmup Fallback)",
+            prompt_injection_detected=False,
+            mitre_attack_id="T1550",
+            evidence="Deterministic JWT alg:none tampering during SLM warmup/outage.",
+            recommended_action="BLOCK_IP",
+            proposed_rule=f"deny {event.client_ip};",
+        )
+    if tok_set & _DETERMINISTIC_EXPLOIT_TOKENS:
+        return SLMVerdict(
+            risk_score=90,
+            is_malicious=True,
+            attack_type="SQLi / OWASP Exploit (Warmup Fallback)",
+            prompt_injection_detected=False,
+            mitre_attack_id="T1190",
+            evidence="Deterministic exploit signature during SLM warmup/outage.",
+            recommended_action="BLOCK_IP",
+            proposed_rule=f"deny {event.client_ip};",
+        )
+    return None
+
+
+async def _handle_tier2_tier3(
+    client: redis.Redis,
+    result: Tier1Event,
+    retriever: ReadOnlyRAGRetriever | None,
+    llm_client: LlamaServerClient,
+    validator: PolicyValidator,
+    containment: AutoContainmentGuard | None = None,
+    notifier: WebhookNotifier | None = None,
+) -> tuple[bool, bool]:
+    """Run Read-Only RAG -> Local SLM (or P2/warmup fast-path) -> Deterministic Validator.
+
+    Returns (alert_published, dlq_routed).
+    """
+    if (
+        settings.enable_p2_fast_path
+        and result.triage_priority == "P2"
+        and not result.prompt_injection_detected
+    ):
+        verdict = _build_p2_fast_verdict(result)
+    else:
+        rag_chunks: list[dict[str, Any]] = []
+        if retriever is not None:
+            try:
+                rag_chunks = await asyncio.to_thread(retriever.retrieve, result, 2)
+            except Exception as exc:
+                logger.warning("RAG retrieval failed for %s: %s", result.request_id, exc)
+
+        try:
+            verdict = await llm_client.analyze(result, rag_chunks)
+        except LLMClientError as exc:
+            fallback_verdict = _build_warmup_fallback_verdict(result)
+            if fallback_verdict is not None:
+                logger.warning(
+                    json.dumps(
+                        {
+                            "event": "tier3_warmup_fallback",
+                            "request_id": result.request_id,
+                            "mitre_attack_id": fallback_verdict.mitre_attack_id,
+                            "error": str(exc),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                verdict = fallback_verdict
+            else:
+                dlq_record = {
+                    "request_id": result.request_id,
+                    "error": str(exc),
+                    "rag_mitre_ids": [c.get("mitre_id", "") for c in rag_chunks],
+                    "tier1_event": result.model_dump(),
+                }
+                await client.xadd(
+                    settings.dlq_stream_key,
+                    {"payload": json.dumps(dlq_record, ensure_ascii=False)},
+                    maxlen=settings.dlq_stream_maxlen,
+                    approximate=True,
+                )
+                logger.warning(
+                    json.dumps(
+                        {
+                            "event": "tier3_dlq",
+                            "request_id": result.request_id,
+                            "rag_mitre_ids": dlq_record["rag_mitre_ids"],
+                            "error": str(exc),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return False, True
+
+    validated = validator.validate(result, verdict)
+    await client.xadd(
+        settings.alerts_stream_key,
+        {"payload": validated.model_dump_json()},
+        maxlen=settings.alerts_stream_maxlen,
+        approximate=True,
+    )
+    logger.info(
+        json.dumps(
+            {
+                "event": "alert_validated",
+                "request_id": validated.request_id,
+                "client_ip": validated.client_ip,
+                "risk_score": validated.risk_score,
+                "mitre_attack_id": validated.mitre_attack_id,
+                "recommended_action": validated.recommended_action,
+                "validator_decision": validated.validator_decision,
+                "triage_priority": result.triage_priority,
+                "scenario_tag": validated.scenario_tag,
+            },
+            ensure_ascii=False,
+        )
+    )
+    if containment is not None:
+        resp = await containment.maybe_respond(
+            client, settings.blocklist_key, result, validated, validator
+        )
+        if notifier is not None:
+            await notifier.maybe_notify(
+                result,
+                validated,
+                resp,
+                autopilot_mode=(
+                    "observe"
+                    if resp.get("reason") == "AUTO_ROLLBACK_MIXED_TRAFFIC_SPIKE"
+                    else containment.autopilot_mode
+                ),
+                redis_client=client,
+            )
+    elif notifier is not None:
+        await notifier.maybe_notify(
+            result,
+            validated,
+            {
+                "action": "NONE",
+                "reason": "CONTAINMENT_DISABLED",
+                "offense_count": 0,
+                "ttl_seconds": 0,
+            },
+            autopilot_mode=settings.autopilot_mode,
+            redis_client=client,
+        )
+    return True, False
+
+
+async def _scheduled_digest_loop(
+    client: redis.Redis,
+    ledger: IncidentLedger | None,
+    stop_event: asyncio.Event,
+    poll_seconds: float = 60.0,
+) -> None:
+    """Periodically push an executive digest webhook when configured (strict fail-open)."""
+    last_sent_ts = time.monotonic()
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=poll_seconds)
+            break
+        except asyncio.TimeoutError:
+            pass
+        except asyncio.CancelledError:
+            break
+
+        try:
+            hgetall_fn = getattr(client, "hgetall", None)
+            stored = await hgetall_fn(settings.runtime_settings_key) if callable(hgetall_fn) else {}
+            stored = stored or {}
+            interval_hours = int(
+                stored.get("digest_interval_hours", str(settings.digest_interval_hours)) or 0
+            )
+            webhook_url = str(stored.get("webhook_url", settings.webhook_url) or "").strip()
+            if interval_hours <= 0 or not webhook_url:
+                continue
+            try:
+                safe_webhook_url = validate_webhook_url(
+                    webhook_url,
+                    allow_private_cidrs=settings.webhook_allow_private_cidrs,
+                    resolve_dns=False,
+                )
+            except ValueError as exc:
+                logger.warning("Scheduled digest webhook blocked by SSRF guard: %s", exc)
+                continue
+            now_mono = time.monotonic()
+            if (now_mono - last_sent_ts) < interval_hours * 3600:
+                continue
+
+            total_logs = int(await client.xlen(settings.log_stream_key))
+            tier1_count = int(await client.xlen(settings.tier1_stream_key))
+            blocked_count = int(await client.hlen(settings.blocklist_key))
+            deceive_count = int(await client.hlen(settings.deceive_key))
+            noise_cut = (
+                round(max(0.0, (1.0 - tier1_count / total_logs)) * 100.0, 1)
+                if total_logs > 0
+                else 0.0
+            )
+            ledger_summary = ledger.summary() if ledger is not None else {}
+            text = (
+                f"[AEGIS SCHEDULED DIGEST] logs={total_logs} | noise_cut={noise_cut}% | "
+                f"blocked={blocked_count} | decoy={deceive_count} | "
+                f"ledger_total={ledger_summary.get('total', 0)}"
+            )
+            body = {
+                "event": "AEGIS_EXECUTIVE_DIGEST",
+                "severity": "INFO",
+                "text": text,
+                "scheduled": True,
+                "interval_hours": interval_hours,
+                "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            }
+            async with build_webhook_client(
+                timeout=settings.webhook_timeout_seconds,
+                allow_private_cidrs=settings.webhook_allow_private_cidrs,
+            ) as hc:
+                r = await hc.post(safe_webhook_url, json=body)
+            if r.status_code < 400:
+                last_sent_ts = now_mono
+                if ledger is not None:
+                    ledger.record(
+                        {
+                            "request_id": "",
+                            "client_ip": "system",
+                            "action": "SCHEDULED_DIGEST_SENT",
+                            "ttl_seconds": 0,
+                            "offense_count": 0,
+                            "risk_score": 0,
+                            "mitre_attack_id": "",
+                            "attack_type": "Executive Digest",
+                            "reason": f"Scheduled digest sent (every {interval_hours}h)",
+                            "autopilot_mode": settings.autopilot_mode,
+                        }
+                    )
+            else:
+                logger.warning("Scheduled digest returned HTTP %d (fail-open)", r.status_code)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("Scheduled digest loop error (fail-open): %s", exc)
+
+
+async def run_worker() -> None:
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    client = redis.from_url(settings.redis_url, decode_responses=True)
+    tier1 = Tier1Filter(settings)
+
+    retriever: ReadOnlyRAGRetriever | None = None
+    llm_client: LlamaServerClient | None = None
+    validator: PolicyValidator | None = None
+    containment: AutoContainmentGuard | None = None
+    notifier: WebhookNotifier | None = None
+    ledger: IncidentLedger | None = None
+    digest_task: asyncio.Task[None] | None = None
+
+    if settings.enable_tier2_tier3:
+        retriever = await asyncio.to_thread(_init_rag_components)
+        llm_client = LlamaServerClient(
+            base_url=settings.llama_server_url,
+            timeout_seconds=settings.llm_timeout_seconds,
+        )
+        validator = PolicyValidator(whitelist_cidrs=settings.whitelist_cidrs)
+        ledger = IncidentLedger(db_path=settings.ledger_db_path)
+        containment = AutoContainmentGuard(
+            enabled=settings.enable_auto_containment,
+            ttl_seconds=settings.auto_containment_ttl_seconds,
+            max_per_5m=settings.auto_containment_max_per_5m,
+            autopilot_mode=settings.autopilot_mode,
+            autopilot_mode_key=settings.autopilot_mode_key,
+            ttl_ladder=settings.auto_containment_ttl_ladder,
+            tarpit_strikes=settings.auto_tarpit_strikes,
+            tarpit_ttl_seconds=settings.auto_tarpit_ttl_seconds,
+            tarpit_redis_prefix=settings.tarpit_redis_prefix,
+            recidivism_window_seconds=settings.recidivism_window_seconds,
+            allowlist_key=settings.allowlist_key,
+            enable_deception=settings.enable_deception,
+            deceive_key=settings.deceive_key,
+            deceive_ttl_seconds=settings.deceive_ttl_seconds,
+            runtime_settings_key=settings.runtime_settings_key,
+            auto_rollback_mixed_threshold=settings.auto_rollback_mixed_ip_threshold,
+            ledger=ledger,
+        )
+        notifier = WebhookNotifier(
+            webhook_url=settings.webhook_url,
+            cooldown_seconds=settings.webhook_cooldown_seconds,
+            timeout_seconds=settings.webhook_timeout_seconds,
+            runtime_settings_key=settings.runtime_settings_key,
+        )
+        logger.info(
+            "Tier 2/3 pipeline enabled (llama=%s, alerts=%s, dlq=%s)",
+            settings.llama_server_url,
+            settings.alerts_stream_key,
+            settings.dlq_stream_key,
+        )
+
+    processed = 0
+    escalated = 0
+    alerts_count = 0
+    dlq_count = 0
+    tier3_sem = asyncio.Semaphore(2)
+
+    async def _run_tier2_tier3_bounded(entry_id: str, result: Tier1Event) -> tuple[bool, bool]:
+        async with tier3_sem:
+            try:
+                assert llm_client is not None and validator is not None
+                return await _handle_tier2_tier3(
+                    client, result, retriever, llm_client, validator, containment, notifier
+                )
+            except Exception as exc:
+                logger.warning("Tier 2/3 processing failed for %s: %s", entry_id, exc)
+                return False, False
+            finally:
+                try:
+                    await client.xack(
+                        settings.log_stream_key,
+                        settings.consumer_group,
+                        entry_id,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to XACK %s: %s", entry_id, exc)
+
+    try:
+        await ensure_consumer_group(client)
+        digest_task = asyncio.create_task(_scheduled_digest_loop(client, ledger, stop_event))
+        logger.info(
+            "blue-core worker started (stream=%s -> %s)",
+            settings.log_stream_key,
+            settings.tier1_stream_key,
+        )
+
+        while not stop_event.is_set():
+            try:
+                messages = await client.xreadgroup(
+                    groupname=settings.consumer_group,
+                    consumername=settings.consumer_name,
+                    streams={settings.log_stream_key: ">"},
+                    count=20,
+                    block=1000,
+                )
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("Redis XREADGROUP error: %s", exc)
+                await asyncio.sleep(1.0)
+                continue
+
+            if not messages:
+                continue
+
+            pending_tier3: list[tuple[str, Tier1Event]] = []
+            for _stream_name, entries in messages:
+                for entry_id, fields in entries:
+                    deferred_ack = False
+                    try:
+                        raw_payload = fields.get("payload", "{}")
+                        event = RawLogEvent.model_validate_json(raw_payload)
+                        processed += 1
+
+                        result = tier1.evaluate(event)
+                        if result is not None:
+                            escalated += 1
+                            await client.xadd(
+                                settings.tier1_stream_key,
+                                {"payload": result.model_dump_json()},
+                                maxlen=settings.tier1_stream_maxlen,
+                                approximate=True,
+                            )
+                            logger.info(
+                                json.dumps(
+                                    {
+                                        "event": "tier1_escalated",
+                                        "request_id": result.request_id,
+                                        "client_ip": result.client_ip,
+                                        "endpoint": result.endpoint,
+                                        "prompt_injection_detected": result.prompt_injection_detected,
+                                        "reasons": result.tier1_reasons,
+                                        "scenario_tag": result.scenario_tag,
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            )
+
+                            if (
+                                settings.enable_tier2_tier3
+                                and llm_client is not None
+                                and validator is not None
+                            ):
+                                pending_tier3.append((entry_id, result))
+                                deferred_ack = True
+                    except Exception as exc:
+                        logger.warning("Failed to process entry %s: %s", entry_id, exc)
+                    finally:
+                        if not deferred_ack:
+                            try:
+                                await client.xack(
+                                    settings.log_stream_key,
+                                    settings.consumer_group,
+                                    entry_id,
+                                )
+                            except Exception as exc:
+                                logger.warning("Failed to XACK %s: %s", entry_id, exc)
+
+            if pending_tier3:
+                _priority_rank = {"P0": 0, "P1": 1, "P2": 2}
+                pending_tier3.sort(key=lambda item: _priority_rank.get(item[1].triage_priority, 1))
+                outcomes = await asyncio.gather(
+                    *(_run_tier2_tier3_bounded(eid, ev) for eid, ev in pending_tier3)
+                )
+                for alerted, dlqed in outcomes:
+                    alerts_count += int(alerted)
+                    dlq_count += int(dlqed)
+
+            if processed % 25 == 0 and processed > 0:
+                logger.info(
+                    "Pipeline stats: processed=%d escalated=%d dropped=%d alerts=%d dlq=%d",
+                    processed,
+                    escalated,
+                    processed - escalated,
+                    alerts_count,
+                    dlq_count,
+                )
+    finally:
+        if digest_task is not None:
+            digest_task.cancel()
+            try:
+                await digest_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if notifier is not None:
+            await notifier.aclose()
+        if llm_client is not None:
+            await llm_client.aclose()
+        await client.aclose()
+        logger.info(
+            "blue-core worker stopped (processed=%d escalated=%d alerts=%d dlq=%d)",
+            processed,
+            escalated,
+            alerts_count,
+            dlq_count,
+        )
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(run_worker())
+    except KeyboardInterrupt:
+        sys.exit(0)

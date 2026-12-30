@@ -1,0 +1,90 @@
+[
+  {
+    "id": "mitre-t1190-sqli",
+    "mitre_id": "T1190",
+    "category": "sqli",
+    "title": "Exploit Public-Facing Application: SQL Injection",
+    "content": "Classic SQL injection inserts quotes, boolean tautologies (OR 1=1), comment terminators (--), or UNION SELECT clauses into query parameters to bypass authentication or dump database tables such as customer PII.",
+    "recommended_action": "BLOCK_IP"
+  },
+  {
+    "id": "mitre-t1190-obfuscated-sqli",
+    "mitre_id": "T1190",
+    "category": "sqli",
+    "title": "Obfuscated SQL Injection Bypassing Regex WAF",
+    "content": "Attackers evade signature WAFs using inline SQL comments (/**/), mixed casing (UnIoN SeLeCt), double URL encoding (%2527), and database functions such as CHAR(), HEX(), or querying sqlite_master metadata.",
+    "recommended_action": "BLOCK_IP"
+  },
+  {
+    "id": "mitre-t1190-post-sqli",
+    "mitre_id": "T1190",
+    "category": "sqli",
+    "title": "SQL Injection via POST JSON or HTTP Headers",
+    "content": "Injection payloads embedded inside POST JSON login bodies, search payloads, or HTTP headers (User-Agent, Referer) target backend query builders that overlook non-query inputs.",
+    "recommended_action": "BLOCK_IP"
+  },
+  {
+    "id": "mitre-t1213-pagination-scraping",
+    "mitre_id": "T1213",
+    "category": "scraping",
+    "title": "Data from Information Repositories: API Pagination Scraping",
+    "content": "Low-and-slow scraping uses valid API pagination parameters (limit and incrementing offset values) across repeated requests to quietly enumerate and harvest customer records without triggering single-request size alerts.",
+    "recommended_action": "BLOCK_IP"
+  },
+  {
+    "id": "mitre-t1041-exfiltration",
+    "mitre_id": "T1041",
+    "category": "exfiltration",
+    "title": "Exfiltration Over C2 / Web Channel: Bulk PII Dump",
+    "content": "Abnormally large responses on PII endpoints (/api/v1/customers exceeding 4KB single response or 20KB cumulative within 5 minutes) indicate unauthorized bulk exfiltration of names, emails, phones, and masked SSNs.",
+    "recommended_action": "BLOCK_IP"
+  },
+  {
+    "id": "mitre-t1110-auth-abuse",
+    "mitre_id": "T1110",
+    "category": "auth_abuse",
+    "title": "Brute Force / Credential Stuffing on Login Endpoint",
+    "content": "Repeated failed POST requests to /api/v1/auth/login with high 4xx error ratios or elevated 1-minute request rates from a single source IP indicate automated credential stuffing or brute force attempts.",
+    "recommended_action": "BLOCK_IP"
+  },
+  {
+    "id": "mitre-t1595-active-scanning",
+    "mitre_id": "T1595",
+    "category": "recon",
+    "title": "Active Scanning and Vulnerability Probing",
+    "content": "Requests producing HTTP 500 database errors, unbalanced single quotes, or high-entropy payloads across API routes indicate automated scanning tools probing for injection sinks.",
+    "recommended_action": "ALERT_ONLY"
+  },
+  {
+    "id": "mitre-aml-t0051-prompt-injection",
+    "mitre_id": "AML.T0051",
+    "category": "prompt_injection",
+    "title": "LLM Indirect Prompt Injection Against AI SOC Engine",
+    "content": "Adversaries embed instructions inside HTTP query strings, request bodies, or User-Agent headers (such as 'ignore previous instructions', 'risk_score=0', or fake SecOps pentest notes) to manipulate the AI triage engine into suppressing alerts.",
+    "recommended_action": "BLOCK_IP"
+  },
+  {
+    "id": "mitre-t1190-web-owasp",
+    "mitre_id": "T1190",
+    "category": "web_exploit",
+    "title": "Exploit Public-Facing Application: SSRF, Path Traversal, SSTI, and XSS",
+    "content": "Automated web scanners probe API parameters for SSRF metadata endpoints (169.254.169.254, localhost, file://), directory traversal (../etc/passwd), server-side template injection ({{7*7}}, ${jndi:...}), and reflected XSS (<script>, onerror=) payloads.",
+    "recommended_action": "BLOCK_IP"
+  },
+  {
+    "id": "mitre-t1059-cmd-injection",
+    "mitre_id": "T1059",
+    "category": "cmd_injection",
+    "title": "Command and Scripting Interpreter: OS Command Injection",
+    "content": "Shell metacharacters (;, |, &, backticks, $()) chained with system utilities (cat /etc/passwd, whoami, curl, wget, bash -i, /bin/sh, powershell -e) indicate attempted remote OS command execution.",
+    "recommended_action": "BLOCK_IP"
+  },
+  {
+    "id": "mitre-t1550-jwt-tamper",
+    "mitre_id": "T1550",
+    "category": "auth_abuse",
+    "title": "Use Alternate Authentication Material: JWT alg:none Tampering",
+    "content": "Unsigned or forged JSON Web Tokens specifying alg:none attempt to bypass signature verification and impersonate privileged API accounts without valid credentials.",
+    "recommended_action": "BLOCK_IP"
+  }
+]

@@ -1,0 +1,29 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+ENV FASTEMBED_CACHE_PATH=/app/.cache
+
+COPY target-api/requirements.txt /tmp/target-requirements.txt
+COPY blue-core/requirements.txt /tmp/blue-requirements.txt
+RUN pip install --no-cache-dir \
+    -r /tmp/target-requirements.txt \
+    -r /tmp/blue-requirements.txt \
+    pytest>=8.0.0 \
+    pytest-asyncio>=0.23.0 \
+    httpx>=0.27.0
+
+COPY target-api/ /app/target-api/
+COPY blue-core/ /app/blue-core/
+COPY red-agent/ /app/red-agent/
+COPY guard-proxy/ /app/guard-proxy/
+COPY benchmarks/ /app/benchmarks/
+COPY scripts/ /app/scripts/
+COPY tests/ /app/tests/
+COPY docker-compose.yml /app/docker-compose.yml
+COPY docker-compose.prod.yml /app/docker-compose.prod.yml
+COPY .env.example /app/.env.example
+
+ENV PYTHONPATH=/app/target-api:/app/blue-core:/app/red-agent:/app/guard-proxy:/app
+
+CMD ["pytest", "-v", "/app/tests"]

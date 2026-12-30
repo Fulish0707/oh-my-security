@@ -1,0 +1,22 @@
+# AEGIS Production TLS Edge (Caddy)
+#
+# Public HTTPS (automatic Let's Encrypt):
+#   Set APP_DOMAIN=api.yourdomain.com and CONSOLE_DOMAIN=aegis.yourdomain.com
+#
+# Air-gapped / internal HTTPS:
+#   Uncomment `tls internal` inside each site block.
+
+{$APP_DOMAIN:localhost} {
+    # tls internal
+    encode zstd gzip
+    reverse_proxy guard-proxy:8080 {
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}
+
+{$CONSOLE_DOMAIN:console.localhost} {
+    # tls internal
+    encode zstd gzip
+    reverse_proxy soc-dashboard:80
+}
