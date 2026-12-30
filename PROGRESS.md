@@ -1,6 +1,6 @@
 # Project Progress Summary: Air-Gapped Local AI Mini-SOC
 
-> 마지막 업데이트: 2026-12-29
+> 마지막 업데이트: 2026-12-30
 
 ## 1. 확정된 아키텍처 & 하드웨어 기준
 - **대상 GPU:** RTX 4070 Ti (12GB VRAM)
@@ -446,6 +446,23 @@ docker compose --profile benchmark run --rm benchmark python /app/benchmarks/eva
   - 라이브 E2E 스모크 (`scripts/live_e2e_smoke.py`): **`7/7 passed`** (`stack_health` 4/4 `true`, `dlq=0`, `posture=85/A`, `self-test` `4/4`)
   - 라이브 스코프 토큰 프로브: `viewer` 토큰 생성(`ak_3f282777ee18`) → `/api/auth/me` (`token:live-review-viewer:viewer`) → `/api/metrics` (`200`) → `last_used_at` 기록 확인 → `/api/autopilot` (`403`) → `DELETE` 폐기 → `/api/metrics` (`401`), 대시보드 `http://localhost:3000/` (`200`)
 
-## 37. 프로젝트 완료 상태
-- Phase 1 ~ Phase 38 전체 완료: **AEGIS Commercial v1.8 + Console v2** — 스코프드 API 토큰(`admin`/`viewer`, SHA-256 해시, 1회성 공개, 즉시 폐기)·Redis 기반 `jti`/`session_epoch` 세션 폐기·전체 세션 강제 로그아웃, 비루트 컨테이너(`uid=10001`)·`no-new-privileges`·프로덕션 Redis `--requirepass`·비동기 `PUT /api/settings` DNS SSRF 검증·라이브 WS-over-Nginx E2E 스모크, ReDoS 3건 제거/프롬프트 격리/IP-Pinned 웹훅, 심층 보안 감사 15건 하드닝, CIDR/서브넷 제어, 실시간 접근 시뮬레이터, 설정 백업/복원, 보편적 미니멀 보안 콘솔, 블래스트 반경 자동 롤백, 앱 내 PBKDF2 비밀번호 교체, 예약 경영진 다이제스트, 보안 태세 점수/등급(`A+`), 실시간 4점 자가진단, 커스텀 카나리 허니트랩, `viewer` 읽기 전용 UX, 핫 리로드 설정, RBAC/감사 추적, Caddy TLS 번들, 24/7 무인 대응 사다리, 드롭인 `guard-proxy`, 비전문가 Decision Advisor(**`146/146` 테스트 통과**).
+## 37. Phase 39 — Dockerized Headless-Browser E2E UI Suite (Playwright) ✅
+- **파일:** `tests/e2e/Dockerfile.e2e`, `tests/e2e/test_console_e2e.py`, `docker-compose.yml`, `tests/Dockerfile.test`, `soc-dashboard/src/hooks/useAegis.ts`
+- **주요 구현 내역:**
+  - **100% Docker 기반 Playwright Chromium E2E 러너 (`--profile e2e`, `e2e-browser`):** `mcr.microsoft.com/playwright/python:v1.52.0-noble` 이미지 기반으로 호스트 Python/Node 설치 없이 `mini-soc-net` 내부에서 `http://soc-dashboard`를 직접 검증. 기존 `test-runner`는 `--ignore=tests/e2e`로 분리해 기존 단위/통합 테스트 `146 passed` 무결성 유지, `blue-core-api` 개발 `CORS_ALLOW_ORIGINS` 기본값에 `http://soc-dashboard` 추가
+  - **6대 실전 브라우저 E2E 시나리오 (`tests/e2e/test_console_e2e.py`):**
+    1. **Air-Gap / Zero-CDN & 보안 헤더 + 로그인 흐름:** 모든 네트워크 요청을 감시해 외부 호스트 요청 **0건**, uncaught `pageerror` **0건**, 예기치 않은 `console.error` **0건** 강제; Nginx 보안 헤더(`CSP default-src 'self'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`) 검증; 비인증 `LoginScreen` → 잘못된 비밀번호 에러 → 정상 `admin` 로그인 → Overview `Connected`, 태세 등급/점수, 4/4 서비스 `UP` 확인
+    2. **Overview 라이브 WebSocket · `EventDrawer` · 4점 자가진단:** `Requests inspected`, `Recent high-priority events`, `Live`/`Paused` 토글, 이벤트 클릭 → `EventDrawer`(plain-English `Assessment` + 접이식 `<details>` MITRE/Nginx 포렌식 + `Escape` 닫기), **Run 4-Point Self-Test** → **`4/4 passed`** 확인
+    3. **Logs 페이지:** **Live Intercepts** 검색 필터·행 클릭 `EventDrawer`·검색 초기화, **Audit Ledger** 탭 전환 및 필터 검증
+    4. **Access Control & Test access 시뮬레이터:** `127.0.0.1` + `/api/v1/customers` → `ALLOW` / `WHITELIST_INTERNAL`, `203.0.113.77` + `/api/v1/debug/config` → `CANARY`, 임시 CIDR 차단(`203.0.113.0/24`) 추가 → `203.0.113.99` `BLOCK_403` 확인 → UI 해제 및 `finally` 안전 정리
+    5. **Settings & Reports — Scoped API Tokens & 2-Step Global Sign-Out:** `viewer` API 토큰(`e2e-viewer-probe`) 생성 → 1회성 `aegis_ak_...` 배너 표시·복사(`Copied`)·닫기 → 실제 백엔드 RBAC(`/api/metrics` `200`, `/api/blocklist/approve` `403`, `/api/auth/tokens` `403`) 검증 → UI `Revoke` 후 `401` 확인; **Sign out all sessions** 2단계 확인(`Cancel` 복귀 → `Confirm sign out all` → `LoginScreen` 복귀)
+    6. **Viewer RBAC 읽기 전용 UI:** 상단 `Viewer` 배지, Overview 오토파일럿·자가진단 비활성화, Access Control 차단/허용/디코이 비활성화(시뮬레이터는 활성 유지), Settings `Admin only` 안내 및 저장/토큰/설정 내보내기·가져오기/전체 로그아웃 비활성화 검증
+  - **실제 UI 버그 수정 (`soc-dashboard/src/hooks/useAegis.ts`):** 비-HTTPS 내부 폐쇄망 LAN 호스트(`http://soc-dashboard`, `http://10.x.x.x:3000` 등)에서 `navigator.clipboard`가 `undefined`이거나 거부될 때도 복사가 실패하지 않도록 `try/finally` 정리 포함 `document.execCommand("copy")` 폴백 추가 및 `soc-dashboard` 재빌드(`tsc && vite build`, `dist/assets/index-BVXJ2rNH.js`, `1.68s`)
+- **검증:**
+  - Docker Playwright 브라우저 E2E (`docker compose --profile e2e run --rm --build e2e-browser`): **`6/6 passed (9.55s)`** (HTTP/WebSocket 외부 요청 0건, `/ws/events` 실연결·`EventDrawer`·이전 세션 쿠키 `401` 무효화·Viewer Drawer 버튼 비활성화 검증, JS/콘솔 오류 0건)
+  - Docker 전체 Python 테스트 (`docker compose --profile test run --rm --build test-runner`): **`146/146 passed (6.33s)`**
+  - 라이브 상태 청결 확인: 임시 CIDR(`203.0.113.0/24`) 잔여 `0`, 임시 API 토큰(`e2e-viewer-probe`) 잔여 `0`
+
+## 38. 프로젝트 완료 상태
+- Phase 1 ~ Phase 39 전체 완료: **AEGIS Commercial v1.8 + Console v2 + Dockerized Browser E2E** — Playwright 헤드리스 브라우저 E2E 스위트(`6/6`, Zero-CDN/보안 헤더/인증/WebSocket/Drawer/4점 자가진단/Logs/Access Simulator/CIDR/Scoped API Tokens/2-Step Global Sign-Out/Viewer RBAC) + 폐쇄망 HTTP LAN 클립보드 폴백, 스코프드 API 토큰(`admin`/`viewer`, SHA-256 해시, 1회성 공개, 즉시 폐기)·Redis 기반 `jti`/`session_epoch` 세션 폐기·전체 세션 강제 로그아웃, 비루트 컨테이너(`uid=10001`)·`no-new-privileges`·프로덕션 Redis `--requirepass`·비동기 `PUT /api/settings` DNS SSRF 검증·라이브 WS-over-Nginx E2E 스모크, ReDoS 3건 제거/프롬프트 격리/IP-Pinned 웹훅, 심층 보안 감사 15건 하드닝, CIDR/서브넷 제어, 실시간 접근 시뮬레이터, 설정 백업/복원, 보편적 미니멀 보안 콘솔, 블래스트 반경 자동 롤백, 앱 내 PBKDF2 비밀번호 교체, 예약 경영진 다이제스트, 보안 태세 점수/등급(`A+`), 실시간 4점 자가진단, 커스텀 카나리 허니트랩, `viewer` 읽기 전용 UX, 핫 리로드 설정, RBAC/감사 추적, Caddy TLS 번들, 24/7 무인 대응 사다리, 드롭인 `guard-proxy`, 비전문가 Decision Advisor(**`146/146` 단위/통합 테스트 + `6/6` 브라우저 E2E 통과**).
 - 기본 관리자 계정(`Settings & Reports` → **Operator security**에서 즉시 변경 권장): `admin` / `aegis-admin`.

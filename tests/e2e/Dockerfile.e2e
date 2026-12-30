@@ -1,0 +1,12 @@
+FROM mcr.microsoft.com/playwright/python:v1.52.0-noble
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir \
+    "playwright==1.52.0" \
+    "pytest>=8.0.0" \
+    "httpx>=0.27.0"
+
+COPY tests/e2e/ /app/tests/e2e/
+
+CMD ["pytest", "-v", "/app/tests/e2e"]

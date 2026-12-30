@@ -261,8 +261,34 @@ export function useAegis() {
 
   const copyText = useCallback(
     async (key: string, text: string) => {
+      const execCopyFallback = (): boolean => {
+        const textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        try {
+          textarea.select();
+          return document.execCommand("copy");
+        } finally {
+          document.body.removeChild(textarea);
+        }
+      };
+
       try {
-        await navigator.clipboard.writeText(text);
+        let copied = false;
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          try {
+            await navigator.clipboard.writeText(text);
+            copied = true;
+          } catch {
+            copied = execCopyFallback();
+          }
+        } else {
+          copied = execCopyFallback();
+        }
+        if (!copied) throw new Error("execCommand copy failed");
         setCopiedKey(key);
         window.setTimeout(() => setCopiedKey(null), 1500);
       } catch {

@@ -26,4 +26,4 @@ COPY .env.example /app/.env.example
 
 ENV PYTHONPATH=/app/target-api:/app/blue-core:/app/red-agent:/app/guard-proxy:/app
 
-CMD ["pytest", "-v", "/app/tests"]
+CMD ["pytest", "-v", "--ignore=/app/tests/e2e", "/app/tests"]

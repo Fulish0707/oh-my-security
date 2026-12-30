@@ -252,7 +252,7 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:-}
       WHITELIST_CIDRS: ${WHITELIST_CIDRS:-127.0.0.0/8,::1/128,10.0.0.0/24}
       SOC_API_KEY: ${SOC_API_KEY:-mini-soc-dev-key}
-      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://soc-dashboard}
     depends_on:
       redis:
         condition: service_healthy
@@ -311,7 +311,27 @@ services:
     environment:
       PYTHONPATH: /app/target-api:/app/blue-core:/app/red-agent:/app/guard-proxy:/app
       FASTEMBED_CACHE_PATH: /app/.cache
-    command: ["pytest", "-v"]
+    command: ["pytest", "-v", "--ignore=tests/e2e"]
+    networks:
+      - mini-soc-net
+
+  e2e-browser:
+    profiles: ["e2e"]
+    build:
+      context: .
+      dockerfile: tests/e2e/Dockerfile.e2e
+    environment:
+      E2E_BASE_URL: ${E2E_BASE_URL:-http://soc-dashboard}
+      E2E_ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      E2E_ADMIN_PASSWORD: ${ADMIN_PASSWORD:-aegis-admin}
+      E2E_VIEWER_USERNAME: ${VIEWER_USERNAME:-}
+      E2E_VIEWER_PASSWORD: ${VIEWER_PASSWORD:-}
+      E2E_SOC_API_KEY: ${SOC_API_KEY:-mini-soc-dev-key}
+    depends_on:
+      soc-dashboard:
+        condition: service_started
+      blue-core-api:
+        condition: service_healthy
     networks:
       - mini-soc-net
 

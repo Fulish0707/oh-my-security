@@ -84,6 +84,9 @@ docker compose --profile llm up -d --build
 # 단위/통합 테스트 (146건)
 docker compose --profile test run --rm --build test-runner
 
+# 헤드리스 브라우저 E2E UI 테스트 (Playwright Chromium, 6/6, Zero-CDN 검증)
+docker compose --profile e2e run --rm --build e2e-browser
+
 # 라이브 WebSocket-over-Nginx E2E 스모크 테스트 (7/7)
 docker compose --profile test run --rm test-runner \
   python /app/scripts/live_e2e_smoke.py --base-url http://host.docker.internal:3000 --origin http://localhost:3000
@@ -259,7 +262,7 @@ oh-my-security/
 │   ├── eval.py                     # 660건 AgentDojo-aligned 정량 벤치마크 (offline / live)
 │   ├── adaptive_soc_eval.py        # Closed-Loop 적응형 공격/자동 차단 평가
 │   └── redteam_audit.py            # RT-01 ~ RT-06 자체 침투 테스트
-└── tests/                          # Docker 기반 단위/통합/회귀 테스트 (146건)
+└── tests/                          # Docker 기반 단위/통합/회귀 테스트 (146건) + Playwright 브라우저 E2E (tests/e2e/, 6건)
 ```
 
 ---
