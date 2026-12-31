@@ -361,6 +361,9 @@ export default function App() {
               onUpsertPolicy={aegis.upsertPolicy}
               onDeletePolicy={aegis.deletePolicy}
               onCreateCustomRule={aegis.createCustomRule}
+              onUpdateCustomRule={aegis.updateCustomRule}
+              onReorderCustomRules={aegis.reorderCustomRules}
+              onResetCustomRuleHits={aegis.resetCustomRuleHits}
               onDeleteCustomRule={aegis.deleteCustomRule}
               onAddCanary={aegis.addCanary}
               onDeleteCanary={aegis.deleteCanary}

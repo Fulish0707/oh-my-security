@@ -128,8 +128,10 @@ export interface CustomRule {
   action: CustomRuleAction;
   enabled: boolean;
   note: string;
+  hits?: number;
   created_at?: string;
   created_by?: string;
+  updated_at?: string;
 }
 
 export interface RuntimeSettings {

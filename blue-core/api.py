@@ -148,6 +148,22 @@ class CustomRuleRequest(BaseModel):
     note: str = ""
 
 
+class CustomRulePatchRequest(BaseModel):
+    name: str | None = None
+    field: str | None = None
+    header_name: str | None = None
+    match_type: str | None = None
+    pattern: str | None = None
+    action: str | None = None
+    enabled: bool | None = None
+    order: int | None = None
+    note: str | None = None
+
+
+class CustomRuleReorderRequest(BaseModel):
+    rule_ids: list[str]
+
+
 class RuntimeSettingsRequest(BaseModel):
     webhook_url: str | None = None
     webhook_cooldown_seconds: int | None = None
@@ -812,6 +828,20 @@ async def lifespan(app: FastAPI):
         owns_redis = True
     else:
         owns_redis = False
+    if settings.rule_packs_dir:
+        try:
+            from pack_loader import apply_packs_to_redis
+
+            pack_res = await apply_packs_to_redis(
+                app.state.redis,
+                settings.rule_packs_dir,
+                custom_rules_key=settings.custom_rules_key,
+                route_policies_key=settings.route_policies_key,
+                canary_paths_key=settings.canary_paths_key,
+            )
+            logger.info("External rule packs applied (non-clobbering): %s", pack_res)
+        except Exception as exc:
+            logger.warning("External rule packs failed to apply (fail-open): %s", exc)
     try:
         yield
     finally:
@@ -825,7 +855,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_allow_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-API-Key"],
 )
 
@@ -1649,16 +1679,35 @@ def _validate_and_normalize_rule(
     }
 
 
+async def _fetch_custom_rule_hits(client: Any) -> dict[str, int]:
+    hits: dict[str, int] = {}
+    hgetall_fn = getattr(client, "hgetall", None)
+    if not callable(hgetall_fn):
+        return hits
+    try:
+        raw_hits = await hgetall_fn(settings.custom_rules_hits_key)
+    except Exception:
+        return hits
+    for rule_id, raw_val in (raw_hits or {}).items():
+        try:
+            hits[str(rule_id)] = max(0, int(raw_val))
+        except (ValueError, TypeError):
+            hits[str(rule_id)] = 0
+    return hits
+
+
 async def _load_custom_rules(client: Any) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     hgetall_fn = getattr(client, "hgetall", None)
     if callable(hgetall_fn):
         raw_map = await hgetall_fn(settings.custom_rules_key)
+        hits_map = await _fetch_custom_rule_hits(client)
         for rule_id, raw_val in (raw_map or {}).items():
             try:
                 parsed = json.loads(raw_val)
                 if isinstance(parsed, dict):
-                    parsed.setdefault("id", str(rule_id))
+                    rid = str(parsed.setdefault("id", str(rule_id)))
+                    parsed["hits"] = hits_map.get(rid, 0)
                     items.append(parsed)
             except (ValueError, TypeError):
                 continue
@@ -1877,7 +1926,182 @@ async def create_custom_rule(
             "autopilot_mode": await _fetch_autopilot_mode(client),
         }
     )
-    return record
+    return {**record, "hits": 0}
+
+
+@app.post("/api/rules/reorder")
+async def reorder_custom_rules(
+    payload: CustomRuleReorderRequest,
+    operator: str = Depends(require_api_key),
+) -> dict[str, Any]:
+    client = _get_redis(app)
+    existing = await _load_custom_rules(client)
+    by_id: dict[str, dict[str, Any]] = {
+        str(r["id"]): r for r in existing if r.get("id")
+    }
+    ordered_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in payload.rule_ids:
+        cid = str(raw_id).strip()
+        if cid in by_id and cid not in seen:
+            ordered_ids.append(cid)
+            seen.add(cid)
+    for r in existing:
+        cid = str(r.get("id", ""))
+        if cid and cid not in seen:
+            ordered_ids.append(cid)
+            seen.add(cid)
+
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    updated_items: list[dict[str, Any]] = []
+    for idx, cid in enumerate(ordered_ids, start=1):
+        rec = dict(by_id[cid])
+        hits_val = int(rec.pop("hits", 0) or 0)
+        rec["order"] = idx
+        rec["updated_at"] = now_iso
+        await client.hset(
+            settings.custom_rules_key,
+            cid,
+            json.dumps(rec, ensure_ascii=False),
+        )
+        updated_items.append({**rec, "hits": hits_val})
+
+    _get_ledger(app).record(
+        {
+            "request_id": "",
+            "client_ip": "system",
+            "action": "CUSTOM_RULES_REORDERED",
+            "ttl_seconds": 0,
+            "offense_count": 0,
+            "risk_score": 0,
+            "mitre_attack_id": "",
+            "attack_type": "Custom Rule",
+            "reason": f"Reordered {len(updated_items)} rule(s) (by={operator})",
+            "autopilot_mode": await _fetch_autopilot_mode(client),
+        }
+    )
+    return {"items": updated_items, "count": len(updated_items)}
+
+
+@app.patch("/api/rules/{rule_id}")
+async def update_custom_rule(
+    rule_id: str,
+    payload: CustomRulePatchRequest,
+    operator: str = Depends(require_api_key),
+) -> dict[str, Any]:
+    clean_id = rule_id.strip()
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Invalid rule_id")
+    client = _get_redis(app)
+    raw = await client.hget(settings.custom_rules_key, clean_id)
+    if raw is None:
+        raise HTTPException(status_code=404, detail="Custom rule not found")
+    try:
+        existing = json.loads(raw)
+        if not isinstance(existing, dict):
+            raise ValueError("Rule record must be an object")
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=500, detail="Stored custom rule is corrupted") from exc
+
+    merged_order = existing.get("order", 1)
+    if payload.order is not None:
+        if isinstance(payload.order, bool) or not isinstance(payload.order, int):
+            raise HTTPException(status_code=400, detail="order must be an integer between 1 and 1000")
+        if payload.order < 1 or payload.order > 1000:
+            raise HTTPException(status_code=400, detail="order must be between 1 and 1000")
+        merged_order = payload.order
+
+    normalized = _validate_and_normalize_rule(
+        name=payload.name if payload.name is not None else str(existing.get("name", "")),
+        field=payload.field if payload.field is not None else str(existing.get("field", "")),
+        header_name=(
+            payload.header_name
+            if payload.header_name is not None
+            else str(existing.get("header_name", ""))
+        ),
+        match_type=(
+            payload.match_type
+            if payload.match_type is not None
+            else str(existing.get("match_type", "contains"))
+        ),
+        pattern=(
+            payload.pattern if payload.pattern is not None else str(existing.get("pattern", ""))
+        ),
+        action=(
+            payload.action if payload.action is not None else str(existing.get("action", "block"))
+        ),
+        enabled=(
+            bool(payload.enabled)
+            if payload.enabled is not None
+            else bool(existing.get("enabled", True))
+        ),
+        note=payload.note if payload.note is not None else str(existing.get("note", "")),
+    )
+
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    updated: dict[str, Any] = {
+        "id": clean_id,
+        "order": int(merged_order) if isinstance(merged_order, int) and not isinstance(merged_order, bool) else 1,
+        **normalized,
+        "created_at": str(existing.get("created_at") or now_iso),
+        "created_by": str(existing.get("created_by") or operator),
+        "updated_at": now_iso,
+    }
+    await client.hset(
+        settings.custom_rules_key,
+        clean_id,
+        json.dumps(updated, ensure_ascii=False),
+    )
+    hits_map = await _fetch_custom_rule_hits(client)
+    _get_ledger(app).record(
+        {
+            "request_id": "",
+            "client_ip": "system",
+            "action": "CUSTOM_RULE_UPDATED",
+            "ttl_seconds": 0,
+            "offense_count": 0,
+            "risk_score": 0,
+            "mitre_attack_id": "",
+            "attack_type": "Custom Rule",
+            "reason": (
+                f"Updated {clean_id} '{updated['name']}' "
+                f"(enabled={updated['enabled']}, order={updated['order']}, action={updated['action']}) "
+                f"(by={operator})"
+            ),
+            "autopilot_mode": await _fetch_autopilot_mode(client),
+        }
+    )
+    return {**updated, "hits": hits_map.get(clean_id, 0)}
+
+
+@app.post("/api/rules/{rule_id}/reset-hits")
+async def reset_custom_rule_hits(
+    rule_id: str,
+    operator: str = Depends(require_api_key),
+) -> dict[str, Any]:
+    clean_id = rule_id.strip()
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Invalid rule_id")
+    client = _get_redis(app)
+    existing = await client.hget(settings.custom_rules_key, clean_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Custom rule not found")
+    await client.hdel(settings.custom_rules_hits_key, clean_id)
+    _get_ledger(app).record(
+        {
+            "request_id": "",
+            "client_ip": "system",
+            "action": "CUSTOM_RULE_HITS_RESET",
+            "ttl_seconds": 0,
+            "offense_count": 0,
+            "risk_score": 0,
+            "mitre_attack_id": "",
+            "attack_type": "Custom Rule",
+            "reason": f"Reset hit counter for {clean_id} (by={operator})",
+            "autopilot_mode": await _fetch_autopilot_mode(client),
+        }
+    )
+    return {"status": "reset", "id": clean_id, "hits": 0}
 
 
 @app.delete("/api/rules/{rule_id}")
@@ -1893,6 +2117,7 @@ async def delete_custom_rule(
     if existing is None:
         raise HTTPException(status_code=404, detail="Custom rule not found")
     await client.hdel(settings.custom_rules_key, clean_id)
+    await client.hdel(settings.custom_rules_hits_key, clean_id)
     _get_ledger(app).record(
         {
             "request_id": "",
@@ -2337,13 +2562,8 @@ async def get_prometheus_metrics() -> Response:
         if callable(hgetall_fn)
         else 0
     )
-    custom_rules_total = (
-        int(await hlen_fn(settings.custom_rules_key))
-        if callable(hlen_fn)
-        else len(await hgetall_fn(settings.custom_rules_key))
-        if callable(hgetall_fn)
-        else 0
-    )
+    custom_rules_items = await _load_custom_rules(client)
+    custom_rules_total = len(custom_rules_items)
 
     body = render_prometheus_metrics(
         {
@@ -2352,6 +2572,7 @@ async def get_prometheus_metrics() -> Response:
             "allowlist_count": allowlist_count,
             "route_policies_total": route_policies_total,
             "custom_rules_total": custom_rules_total,
+            "custom_rules": custom_rules_items,
             "consumer_pending": stack["consumer_pending"],
             "posture_score": stack["posture_score"],
             "components": stack["components"],
@@ -3080,7 +3301,10 @@ async def export_config(operator: str = Depends(require_api_key)) -> Response:
             "digest_interval_hours": cfg["digest_interval_hours"],
         },
         "policies": policies_data["items"],
-        "custom_rules": custom_rules_data["items"],
+        "custom_rules": [
+            {k: v for k, v in r.items() if k != "hits"}
+            for r in custom_rules_data["items"]
+        ],
         "custom_canaries": canaries_data["custom"],
         "allowlist": allowlist_data["items"],
         "blocklist": [b for b in blocklist_data if not b.get("auto_contained")],

@@ -7,7 +7,7 @@ ENV FASTEMBED_CACHE_PATH=/app/.cache
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY config.py models.py auth.py advisor.py url_safety.py metrics_exporter.py siem.py injection_detector.py feature_extractor.py tier1_filter.py validator.py containment.py ledger.py notifier.py worker.py api.py ./
+COPY config.py models.py auth.py advisor.py url_safety.py metrics_exporter.py siem.py pack_loader.py injection_detector.py feature_extractor.py tier1_filter.py validator.py containment.py ledger.py notifier.py worker.py api.py ./
 COPY rag/ ./rag/
 COPY llm/ ./llm/
 

@@ -686,6 +686,94 @@ export function useAegis() {
     [refreshRest, showToast]
   );
 
+  const updateCustomRule = useCallback(
+    async (
+      ruleId: string,
+      patch: Partial<
+        Pick<
+          CustomRule,
+          | "enabled"
+          | "order"
+          | "name"
+          | "note"
+          | "action"
+          | "pattern"
+          | "match_type"
+          | "field"
+          | "header_name"
+        >
+      >
+    ): Promise<string | null> => {
+      try {
+        const res = await fetch(`/api/rules/${encodeURIComponent(ruleId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = String(data.detail ?? "Failed to update custom rule");
+          showToast("err", msg);
+          return msg;
+        }
+        if (typeof patch.enabled === "boolean") {
+          showToast("ok", `Rule ${patch.enabled ? "enabled" : "disabled"}: ${data.name ?? ruleId}`);
+        } else {
+          showToast("ok", `Updated custom rule: ${data.name ?? ruleId}`);
+        }
+        refreshRest();
+        return null;
+      } catch {
+        const msg = "Network error updating custom rule";
+        showToast("err", msg);
+        return msg;
+      }
+    },
+    [refreshRest, showToast]
+  );
+
+  const reorderCustomRules = useCallback(
+    async (ruleIds: string[]) => {
+      try {
+        const res = await fetch("/api/rules/reorder", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rule_ids: ruleIds }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          showToast("err", String(data.detail ?? "Failed to reorder rules"));
+          return;
+        }
+        refreshRest();
+      } catch {
+        showToast("err", "Network error reordering custom rules");
+      }
+    },
+    [refreshRest, showToast]
+  );
+
+  const resetCustomRuleHits = useCallback(
+    async (ruleId: string) => {
+      try {
+        const res = await fetch(
+          `/api/rules/${encodeURIComponent(ruleId)}/reset-hits`,
+          { method: "POST" }
+        );
+        if (res.ok) {
+          showToast("ok", `Reset hit counter for ${ruleId}`);
+          refreshRest();
+        } else {
+          const data = await res.json().catch(() => ({}));
+          showToast("err", String(data.detail ?? "Failed to reset hit counter"));
+        }
+      } catch {
+        showToast("err", "Network error resetting hit counter");
+      }
+    },
+    [refreshRest, showToast]
+  );
+
   const addCanary = useCallback(
     async (path: string) => {
       const res = await fetch("/api/canaries", {
@@ -1042,6 +1130,9 @@ export function useAegis() {
     upsertPolicy,
     deletePolicy,
     createCustomRule,
+    updateCustomRule,
+    reorderCustomRules,
+    resetCustomRuleHits,
     deleteCustomRule,
     addCanary,
     deleteCanary,

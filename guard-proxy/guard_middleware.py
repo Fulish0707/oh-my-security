@@ -743,6 +743,7 @@ class FailOpenCustomRuleStore:
         self,
         redis_url: str,
         rules_key: str = "soc:custom_rules",
+        hits_key: str = "soc:custom_rules:hits",
         enabled: bool = True,
         cache_ttl_seconds: float = 2.0,
         lookup_timeout: float = 0.15,
@@ -751,6 +752,7 @@ class FailOpenCustomRuleStore:
         self.redis_url = redis_url
         self.redis_password = redis_password
         self.rules_key = rules_key
+        self.hits_key = hits_key
         self.enabled = enabled
         self.cache_ttl_seconds = max(0.0, float(cache_ttl_seconds))
         self.lookup_timeout = lookup_timeout
@@ -846,6 +848,21 @@ class FailOpenCustomRuleStore:
             return None
         await self._refresh_cache()
         return evaluate_custom_rules(self._cache, method=method, path=path, headers=headers)
+
+    async def record_hit(self, rule_id: str) -> None:
+        """Increment per-rule hit counter in a separate Redis Hash (fail-open, race-free)."""
+        if not self.enabled or self._client is None or not rule_id:
+            return
+        hincrby_fn = getattr(self._client, "hincrby", None)
+        if not callable(hincrby_fn):
+            return
+        try:
+            await asyncio.wait_for(
+                hincrby_fn(self.hits_key, str(rule_id), 1),
+                timeout=self.lookup_timeout,
+            )
+        except Exception as exc:
+            self._warn_rate_limited(f"CustomRuleStore hit counter failed (fail-open): {exc}")
 
 
 class FailOpenRouteRateLimiter:

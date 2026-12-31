@@ -1,0 +1,220 @@
+# oh-my-security — Standalone CPU-First / Optional-GPU Compose Stack
+# No demo target-api or red-agent. Point UPSTREAM_URL at your own app.
+#
+# CPU-only quick start:
+#   UPSTREAM_URL=http://host.docker.internal:8000 REDIS_PASSWORD=... SOC_API_KEY=... \
+#     ADMIN_PASSWORD=... SESSION_SECRET=... \
+#     docker compose -f deploy/docker-compose.standalone.yml up -d --build
+#
+# With local Qdrant RAG + 8B GPU SLM (12 GB VRAM):
+#   ENABLE_TIER2_TIER3=true docker compose -f deploy/docker-compose.standalone.yml \
+#     --profile llm up -d --build
+
+services:
+  redis:
+    image: redis:7-alpine
+    command:
+      [
+        "redis-server",
+        "--maxmemory",
+        "512mb",
+        "--maxmemory-policy",
+        "noeviction",
+        "--appendonly",
+        "yes",
+        "--requirepass",
+        "${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}",
+      ]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}
+    volumes:
+      - redis-data:/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - ohmysec-net
+    restart: unless-stopped
+
+  qdrant:
+    profiles: ["llm"]
+    image: qdrant/qdrant:v1.13.4
+    volumes:
+      - qdrant-data:/qdrant/storage
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - ohmysec-net
+    restart: unless-stopped
+
+  llama-server:
+    profiles: ["llm"]
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    volumes:
+      - ../models:/models:ro
+    command:
+      [
+        "--model",
+        "/models/${LLAMA_MODEL_FILE:-Foundation-Sec-8B-Instruct.i1-Q5_K_M.gguf}",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8080",
+        "--ctx-size",
+        "4096",
+        "--parallel",
+        "2",
+        "--n-gpu-layers",
+        "99",
+        "--flash-attn",
+        "on",
+        "--cache-reuse",
+        "256",
+      ]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: ["gpu"]
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - ohmysec-net
+    restart: unless-stopped
+
+  guard-proxy:
+    build:
+      context: ../guard-proxy
+    ports:
+      - "${GUARD_PROXY_PORT:-8088}:8080"
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      UPSTREAM_URL: ${UPSTREAM_URL:?Set UPSTREAM_URL to your protected app}
+      UPSTREAM_TIMEOUT_SECONDS: ${UPSTREAM_TIMEOUT_SECONDS:-15.0}
+      REDIS_URL: redis://redis:6379/0
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}
+      ENABLE_BLOCKLIST: "true"
+      ALLOWLIST_KEY: soc:allowlist
+      ENABLE_DECEPTION: ${ENABLE_DECEPTION:-true}
+      DECEIVE_KEY: soc:deceive
+      ROUTE_POLICIES_KEY: soc:route_policies
+      CUSTOM_RULES_KEY: soc:custom_rules
+      CUSTOM_RULES_HITS_KEY: soc:custom_rules:hits
+      ENABLE_TARPIT: ${ENABLE_TARPIT:-true}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-172.16.0.0/12,10.0.0.0/8}
+      WHITELIST_CIDRS: ${WHITELIST_CIDRS:-127.0.0.0/8,::1/128,10.0.0.0/24}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8080/guard/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - ohmysec-net
+    restart: unless-stopped
+
+  blue-core:
+    build:
+      context: ../blue-core
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - fastembed-cache:/app/.cache
+      - blue-core-data:/app/data
+      - ./packs:/app/packs:ro
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}
+      QDRANT_URL: http://qdrant:6333
+      LLAMA_SERVER_URL: http://llama-server:8080
+      ENABLE_TIER2_TIER3: ${ENABLE_TIER2_TIER3:-false}
+      ENABLE_AUTO_CONTAINMENT: "true"
+      ENABLE_DECEPTION: ${ENABLE_DECEPTION:-true}
+      AUTOPILOT_MODE: ${AUTOPILOT_MODE:-guarded_auto}
+      RULE_PACKS_DIR: ${RULE_PACKS_DIR:-/app/packs}
+      WHITELIST_CIDRS: ${WHITELIST_CIDRS:-127.0.0.0/8,::1/128,10.0.0.0/24}
+      WEBHOOK_URL: ${WEBHOOK_URL:-}
+      LEDGER_DB_PATH: /app/data/ledger.db
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - ohmysec-net
+    restart: unless-stopped
+
+  blue-core-api:
+    build:
+      context: ../blue-core
+    command: ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "127.0.0.1:8001:8001"
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - blue-core-data:/app/data
+      - ./packs:/app/packs:ro
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}
+      QDRANT_URL: http://qdrant:6333
+      LLAMA_SERVER_URL: http://llama-server:8080
+      GUARD_PROXY_URL: http://guard-proxy:8080
+      SOC_API_KEY: ${SOC_API_KEY:?Set strong SOC_API_KEY}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set strong ADMIN_PASSWORD}
+      SESSION_SECRET: ${SESSION_SECRET:?Set strong SESSION_SECRET}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      RULE_PACKS_DIR: ${RULE_PACKS_DIR:-/app/packs}
+      LEDGER_DB_PATH: /app/data/ledger.db
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - ohmysec-net
+    restart: unless-stopped
+
+  soc-dashboard:
+    build:
+      context: ../soc-dashboard
+    ports:
+      - "${CONSOLE_PORT:-3000}:80"
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      API_UPSTREAM: http://blue-core-api:8001
+    depends_on:
+      - blue-core-api
+    networks:
+      - ohmysec-net
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  qdrant-data:
+  fastembed-cache:
+  blue-core-data:
+
+networks:
+  ohmysec-net:
+    driver: bridge

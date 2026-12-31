@@ -1,0 +1,41 @@
+{
+  "name": "example-private-pack",
+  "version": "1.0",
+  "description": "Template external detection pack. Replace canary paths and rules with instance-specific values outside your public repo.",
+  "custom_rules": [
+    {
+      "id": "pack_example_block_masscan",
+      "order": 10,
+      "name": "Block masscan user-agent",
+      "field": "user_agent",
+      "match_type": "contains",
+      "pattern": "masscan",
+      "action": "block",
+      "enabled": true,
+      "note": "Seeded from external pack"
+    }
+  ],
+  "route_policies": [
+    {
+      "path_prefix": "/api/v1/login",
+      "mode": "strict",
+      "rate_limit_rpm": 30,
+      "rate_limit_burst": 10,
+      "note": "Tighter protection and rate limit for authentication endpoint"
+    }
+  ],
+  "canaries": [
+    "/internal/secret-export-change-me",
+    "/admin/legacy-console-change-me"
+  ],
+  "knowledge_docs": [
+    {
+      "id": "pack-kb-private-admin",
+      "mitre_id": "T1595",
+      "category": "custom_pack",
+      "title": "Internal Legacy Admin Probe",
+      "content": "Any request targeting private legacy admin canary endpoints indicates active reconnaissance and should be escalated for containment.",
+      "recommended_action": "BLOCK_IP"
+    }
+  ]
+}

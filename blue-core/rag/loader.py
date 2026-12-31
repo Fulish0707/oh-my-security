@@ -31,6 +31,7 @@ def seed_knowledge_base(
     embedder: Embedder,
     kb_dir: Path = DEFAULT_KB_DIR,
     force: bool = False,
+    extra_docs: list[dict] | None = None,
 ) -> int:
     """Idempotently seed static MITRE/policy docs into Qdrant.
 
@@ -60,6 +61,8 @@ def seed_knowledge_base(
         )
 
     docs = _load_static_docs(kb_dir)
+    if extra_docs:
+        docs.extend(d for d in extra_docs if isinstance(d, dict) and d.get("id"))
     if not docs:
         return 0
 

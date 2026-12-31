@@ -18,6 +18,7 @@ from ledger import IncidentLedger
 from llm.client import LlamaServerClient, LLMClientError
 from models import RawLogEvent, SLMVerdict, Tier1Event
 from notifier import WebhookNotifier
+from pack_loader import load_packs_from_dir
 from rag.embedder import TextEmbedder
 from rag.loader import seed_knowledge_base
 from rag.retriever import ReadOnlyRAGRetriever
@@ -61,7 +62,17 @@ def _init_rag_components() -> ReadOnlyRAGRetriever | None:
     try:
         qdrant = QdrantClient(url=settings.qdrant_url, timeout=10, check_compatibility=False)
         embedder = TextEmbedder(model_name=settings.embedding_model)
-        seed_knowledge_base(qdrant, settings.qdrant_collection, embedder)
+        extra_docs = (
+            load_packs_from_dir(settings.rule_packs_dir)["knowledge_docs"]
+            if settings.rule_packs_dir
+            else None
+        )
+        seed_knowledge_base(
+            qdrant,
+            settings.qdrant_collection,
+            embedder,
+            extra_docs=extra_docs,
+        )
         logger.info(
             "Read-Only RAG ready (url=%s, collection=%s, model=%s, dim=%d)",
             settings.qdrant_url,

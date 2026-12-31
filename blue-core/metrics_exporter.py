@@ -130,6 +130,34 @@ def render_prometheus_metrics(snapshot: dict[str, Any]) -> str:
         "Number of configured custom header/UA/method/path rules.",
         [(None, custom_rules_total)],
     )
+    custom_rules: list[dict[str, Any]] = list(snapshot.get("custom_rules") or [])
+    rule_hit_samples: list[tuple[dict[str, str] | None, int | float]] = []
+    for r in custom_rules:
+        if not isinstance(r, dict) or not r.get("id"):
+            continue
+        try:
+            hit_val = max(0, int(r.get("hits", 0) or 0))
+        except (ValueError, TypeError):
+            hit_val = 0
+        rule_hit_samples.append(
+            (
+                {
+                    "rule_id": str(r.get("id", "")),
+                    "name": str(r.get("name", ""))[:64],
+                    "action": str(r.get("action", "")),
+                    "enabled": "true" if r.get("enabled", True) else "false",
+                },
+                hit_val,
+            )
+        )
+    if rule_hit_samples:
+        _metric_block(
+            lines,
+            "ohmysec_custom_rule_hits_total",
+            "counter",
+            "Total requests matched by each custom rule.",
+            rule_hit_samples,
+        )
     _metric_block(
         lines,
         "ohmysec_circuit_breaker_5m",

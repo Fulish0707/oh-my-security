@@ -178,6 +178,10 @@ class Settings:
         self.session_ttl_seconds: int = int(os.getenv("SESSION_TTL_SECONDS", "43200"))
         self.route_policies_key: str = os.getenv("ROUTE_POLICIES_KEY", "soc:route_policies")
         self.custom_rules_key: str = os.getenv("CUSTOM_RULES_KEY", "soc:custom_rules")
+        self.custom_rules_hits_key: str = os.getenv(
+            "CUSTOM_RULES_HITS_KEY", "soc:custom_rules:hits"
+        )
+        self.rule_packs_dir: str = os.getenv("RULE_PACKS_DIR", "").strip()
         self.runtime_settings_key: str = os.getenv("RUNTIME_SETTINGS_KEY", "soc:settings")
         self.canary_paths_key: str = os.getenv("CANARY_PATHS_KEY", "soc:canary_paths")
         self.admin_hash_key: str = os.getenv("ADMIN_HASH_KEY", "soc:auth:admin_hash")

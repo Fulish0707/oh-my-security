@@ -1,5 +1,17 @@
 import { useState, type FormEvent } from "react";
-import { Ban, Check, Copy, Drama, FlaskConical, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Ban,
+  Check,
+  Copy,
+  Drama,
+  FlaskConical,
+  Plus,
+  RotateCcw,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
 import type {
   AccessSimulateResult,
   AllowlistEntry,
@@ -52,6 +64,25 @@ interface AccessControlPageProps {
     action: CustomRuleAction;
     note?: string;
   }) => Promise<string | null>;
+  onUpdateCustomRule: (
+    ruleId: string,
+    patch: Partial<
+      Pick<
+        CustomRule,
+        | "enabled"
+        | "order"
+        | "name"
+        | "note"
+        | "action"
+        | "pattern"
+        | "match_type"
+        | "field"
+        | "header_name"
+      >
+    >
+  ) => Promise<string | null>;
+  onReorderCustomRules: (ruleIds: string[]) => Promise<void>;
+  onResetCustomRuleHits: (ruleId: string) => Promise<void>;
   onDeleteCustomRule: (ruleId: string) => Promise<void>;
   onAddCanary: (path: string) => Promise<void>;
   onDeleteCanary: (path: string) => Promise<void>;
@@ -111,6 +142,9 @@ export function AccessControlPage({
   onUpsertPolicy,
   onDeletePolicy,
   onCreateCustomRule,
+  onUpdateCustomRule,
+  onReorderCustomRules,
+  onResetCustomRuleHits,
   onDeleteCustomRule,
   onAddCanary,
   onDeleteCanary,
@@ -956,54 +990,130 @@ export function AccessControlPage({
             <table className="w-full text-left text-xs">
               <thead className="border-b border-zinc-800 bg-zinc-950/60 text-[11px] text-zinc-500">
                 <tr>
-                  <th className="px-4 py-2.5 font-medium">Name</th>
+                  <th className="px-4 py-2.5 font-medium">Priority</th>
+                  <th className="px-3 py-2.5 font-medium">Status</th>
+                  <th className="px-3 py-2.5 font-medium">Name</th>
                   <th className="px-3 py-2.5 font-medium">Condition</th>
                   <th className="px-3 py-2.5 font-medium">Action</th>
+                  <th className="px-3 py-2.5 text-right font-medium">Hits</th>
                   <th className="px-3 py-2.5 font-medium">Note</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Delete</th>
+                  <th className="px-4 py-2.5 text-right font-medium">Controls</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/70">
                 {customRules.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-4 py-12 text-center text-zinc-500">
+                    <td colSpan={8} className="px-4 py-12 text-center text-zinc-500">
                       No custom header, User-Agent, method, or path rules configured.
                     </td>
                   </tr>
                 ) : (
-                  customRules.map((r) => (
-                    <tr key={r.id} className="hover:bg-zinc-900/50">
-                      <td className="whitespace-nowrap px-4 py-2.5 font-medium text-white">
-                        {r.name}
-                        <span className="ml-2 font-mono text-[10px] text-zinc-500">{r.id}</span>
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-[11px] text-zinc-300">
-                        {r.field === "header" ? `header:${r.header_name}` : r.field}{" "}
-                        <span className="text-zinc-500">{r.match_type}</span>{" "}
-                        <span className="text-zinc-100">{r.pattern}</span>
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5">
-                        <span
-                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${CUSTOM_ACTION_BADGE[r.action]}`}
-                        >
-                          {r.action}
-                        </span>
-                      </td>
-                      <td className="max-w-[220px] truncate px-3 py-2.5 text-zinc-400">
-                        {r.note || "—"}
-                      </td>
-                      <td className="px-4 py-2.5 text-right">
-                        <button
-                          disabled={isReadOnly}
-                          onClick={() => onDeleteCustomRule(r.id)}
-                          className="rounded border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:border-rose-500/40 hover:text-rose-200 disabled:opacity-40"
-                          aria-label={`Delete custom rule ${r.name}`}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                  customRules.map((r, idx) => {
+                    const hits = r.hits ?? 0;
+                    const moveRule = (delta: number) => {
+                      const next = idx + delta;
+                      if (next < 0 || next >= customRules.length) return;
+                      const ids = customRules.map((x) => x.id);
+                      const [moved] = ids.splice(idx, 1);
+                      ids.splice(next, 0, moved);
+                      void onReorderCustomRules(ids);
+                    };
+                    return (
+                      <tr
+                        key={r.id}
+                        className={`hover:bg-zinc-900/50 ${r.enabled ? "" : "opacity-60"}`}
+                      >
+                        <td className="whitespace-nowrap px-4 py-2.5 font-mono text-[11px] text-zinc-400 tabular-nums">
+                          #{idx + 1}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5">
+                          <button
+                            type="button"
+                            disabled={isReadOnly}
+                            onClick={() =>
+                              void onUpdateCustomRule(r.id, { enabled: !r.enabled })
+                            }
+                            aria-label={`${r.enabled ? "Disable" : "Enable"} custom rule ${r.name}`}
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase transition disabled:opacity-40 ${
+                              r.enabled
+                                ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
+                                : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200"
+                            }`}
+                          >
+                            {r.enabled ? "Enabled" : "Disabled"}
+                          </button>
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5 font-medium text-white">
+                          {r.name}
+                          <span className="ml-2 font-mono text-[10px] text-zinc-500">{r.id}</span>
+                        </td>
+                        <td className="px-3 py-2.5 font-mono text-[11px] text-zinc-300">
+                          {r.field === "header" ? `header:${r.header_name}` : r.field}{" "}
+                          <span className="text-zinc-500">{r.match_type}</span>{" "}
+                          <span className="text-zinc-100">{r.pattern}</span>
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5">
+                          <span
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${CUSTOM_ACTION_BADGE[r.action]}`}
+                          >
+                            {r.action}
+                          </span>
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[11px] text-zinc-200 tabular-nums">
+                          <span className="inline-flex items-center justify-end gap-1.5">
+                            <span>{hits}</span>
+                            {hits > 0 && !isReadOnly && (
+                              <button
+                                type="button"
+                                onClick={() => void onResetCustomRuleHits(r.id)}
+                                className="rounded border border-zinc-800 bg-zinc-900 p-0.5 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200"
+                                title="Reset hit counter"
+                                aria-label={`Reset hits for ${r.name}`}
+                              >
+                                <RotateCcw className="h-2.5 w-2.5" />
+                              </button>
+                            )}
+                          </span>
+                        </td>
+                        <td className="max-w-[180px] truncate px-3 py-2.5 text-zinc-400">
+                          {r.note || "—"}
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-2.5 text-right">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={isReadOnly || idx === 0}
+                              onClick={() => moveRule(-1)}
+                              className="rounded border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:border-zinc-600 hover:text-white disabled:opacity-30"
+                              title="Move up (higher priority)"
+                              aria-label={`Move up ${r.name}`}
+                            >
+                              <ArrowUp className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isReadOnly || idx === customRules.length - 1}
+                              onClick={() => moveRule(1)}
+                              className="rounded border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:border-zinc-600 hover:text-white disabled:opacity-30"
+                              title="Move down (lower priority)"
+                              aria-label={`Move down ${r.name}`}
+                            >
+                              <ArrowDown className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isReadOnly}
+                              onClick={() => onDeleteCustomRule(r.id)}
+                              className="rounded border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:border-rose-500/40 hover:text-rose-200 disabled:opacity-40"
+                              aria-label={`Delete custom rule ${r.name}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

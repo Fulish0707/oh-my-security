@@ -208,6 +208,7 @@ def create_guard_app(
     enable_deception: bool | None = None,
     route_policies_key: str | None = None,
     custom_rules_key: str | None = None,
+    custom_rules_hits_key: str | None = None,
     enable_custom_rules: bool | None = None,
     enable_rate_limit: bool | None = None,
     rate_limit_prefix: str | None = None,
@@ -252,6 +253,9 @@ def create_guard_app(
     )
     cfg_policies_key = route_policies_key or os.getenv("ROUTE_POLICIES_KEY", "soc:route_policies")
     cfg_custom_rules_key = custom_rules_key or os.getenv("CUSTOM_RULES_KEY", "soc:custom_rules")
+    cfg_custom_rules_hits_key = custom_rules_hits_key or os.getenv(
+        "CUSTOM_RULES_HITS_KEY", "soc:custom_rules:hits"
+    )
     cfg_enable_custom_rules = (
         enable_custom_rules
         if enable_custom_rules is not None
@@ -335,6 +339,7 @@ def create_guard_app(
                 redis_url=cfg_redis_url,
                 redis_password=cfg_redis_password,
                 rules_key=cfg_custom_rules_key,
+                hits_key=cfg_custom_rules_hits_key,
                 enabled=cfg_enable_custom_rules,
             )
         if getattr(app_instance.state, "rate_limiter", None) is None:
@@ -524,6 +529,8 @@ def create_guard_app(
             if matched_custom is not None:
                 rule_action = str(matched_custom.get("action", "")).lower()
                 rule_id = str(matched_custom.get("id", ""))
+                if rule_id:
+                    await custom_rules.record_hit(rule_id)
                 captured_headers["x-custom-rule"] = f"{rule_id}:{rule_action}"
                 if rule_action == "allow":
                     enforce = False
