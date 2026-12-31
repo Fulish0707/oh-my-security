@@ -85,10 +85,10 @@ class IncidentLedger:
                     conn.execute(
                         """
                         DELETE FROM incident_actions
-                        WHERE id NOT IN (
+                        WHERE id <= (
                             SELECT id FROM incident_actions
                             ORDER BY id DESC
-                            LIMIT ?
+                            LIMIT 1 OFFSET ?
                         )
                         """,
                         (self.max_rows,),

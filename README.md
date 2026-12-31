@@ -6,7 +6,7 @@
 
 Run it in front of any HTTP/REST app on a single 12 GB GPU — no cloud APIs, no external CDNs, no code changes to your app.
 
-`v2.1.0` · `Docker Compose` · `RTX 4070 Ti (12 GB)` · `165 Unit + 6 E2E Tests` · `Zero Cloud APIs`
+`v2.5.0` · `Apache-2.0` · `Docker Compose` · `CPU-first / Optional GPU` · `196 Unit + 6 E2E Tests` · `Zero Cloud APIs`
 
 [Quick Start](#quick-start) · [How It Works](#how-it-works) · [Features](#features) · [Testing](#testing) · [Operator Guide](docs/OPERATOR_QUICKSTART.md)
 
@@ -41,8 +41,8 @@ Run it in front of any HTTP/REST app on a single 12 GB GPU — no cloud APIs, no
 
 | Layer | What You Get |
 | :--- | :--- |
-| **Edge Gateway** | Drop-in `guard-proxy` with per-route policies (`bypass`/`observe`/`standard`/`strict`), atomic Redis Lua rate limits (`429` + `Retry-After`), linear `O(N)` header/UA/method/path rules (no regex), path smuggling defense, and canary traps. |
-| **Local Analysis** | Detects obfuscated/blind SQLi, OWASP Top 10 payloads, BOLA/IDOR, multi-horizon scraping, auth sprays, and encoded prompt injections — using CPU/ONNX embeddings and a local 8B model. |
+| **Edge Gateway** | Drop-in `guard-proxy` with per-route policies (`bypass`/`observe`/`standard`/`strict`), atomic Redis Lua rate limits (`429` + `Retry-After`), linear `O(N)` header/UA/method/path rules (no regex) with live toggle/reorder/hit counters, async off-path telemetry, path smuggling defense, and canary traps. |
+| **Local Analysis** | Generic REST path-template normalization (`/users/{id}`, `/orders/{uuid}`, `/oauth/token`), decoupled Tier 1/Tier 3 `PriorityQueue`, TTL/LRU `SLMVerdictCache`, and detection for obfuscated/blind SQLi, OWASP Top 10 payloads, BOLA/IDOR, multi-horizon scraping, auth sprays, and encoded prompt injections. |
 | **Safe Automation** | Switch live between `observe`, `guarded_auto`, and `strict_auto`. Graduated actions (tarpit → honey-token decoy → escalating `403` TTL), circuit breaker (`10 / 5m`), mixed-traffic rollback guard, and plain-English triage verdicts. |
 | **Web Console** | Minimalist 4-page UI (**Overview**, **Logs**, **Access Control**, **Settings & Reports**) with a live **Test access** simulator, 4-step hardening checklist, 4-point self-test, PBKDF2 `HttpOnly` auth, `admin`/`viewer` RBAC, scoped API tokens, Prometheus `/metrics` + Grafana template, CEF/JSONL SIEM sink, and `v2.0` backup/restore. |
 
@@ -79,7 +79,7 @@ docker compose --profile llm up -d --build
 Everything runs in Docker — no host Python or Node.js required.
 
 ```bash
-# Unit & integration tests (165 tests)
+# Unit & integration tests (196 tests)
 docker compose --profile test run --rm --build test-runner
 
 # Headless Chromium browser E2E (6 tests, zero external requests)

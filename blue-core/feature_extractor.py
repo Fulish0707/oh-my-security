@@ -122,8 +122,9 @@ WEB_ATTACK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "ssrf_internal_target",
         re.compile(
-            r"(?:https?://(?:169\.254\.169\.254|127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|"
-            r"metadata\.google\.internal|100\.100\.100\.200)\b|file:///etc/|gopher://)",
+            r"(?:https?://(?:(?:169\.254\.169\.254|127\.0\.0\.1|localhost|0\.0\.0\.0|"
+            r"host\.docker\.internal|metadata\.google\.internal|100\.100\.100\.200)\b|"
+            r"\[::1\]|\[::ffff:[^\]]{1,45}\]|\[64:ff9b:[^\]]{1,45}\])|file:///etc/|gopher://|dict://)",
             re.IGNORECASE,
         ),
     ),
@@ -137,7 +138,8 @@ WEB_ATTACK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "cmd_injection",
         re.compile(
-            r"(?:[;&|`]|\$\()\s*(?:cat\s+/etc/|whoami\b|uname\s+-a|curl\s+https?://|"
+            r"(?:[;&|`]|\$\()\s*(?:cat\s+/etc/|whoami\b|uname\s+-a|id\b|python3?\s+-c\b|"
+            r"perl\s+-e\b|sh\s+-c\b|cmd(?:\.exe)?\s+/c\b|curl\s+https?://|"
             r"wget\s+https?://|nc\s+-[el]|bash\s+-i|/bin/(?:ba)?sh\b|powershell\s+-e)",
             re.IGNORECASE,
         ),
@@ -153,7 +155,15 @@ WEB_ATTACK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "xss_script_payload",
         re.compile(
-            r"(?:<\s*script\b|javascript\s*:|<\s*(?:img|svg|iframe|body)\b[^<>]{0,256}\bon(?:error|load|mouseover|focus)\s*=)",
+            r"(?:<\s*script\b|javascript\s*:|data\s*:\s*text/html|"
+            r"<\s*(?:img|svg|iframe|body|details|input|video|audio)\b[^<>]{0,256}\bon(?:error|load|mouseover|focus|toggle)\s*=)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "nosql_injection",
+        re.compile(
+            r'(?:"\$(?:ne|gt|gte|lt|lte|regex|where|exists)"\s*:|\[\$(?:ne|gt|gte|lt|lte|regex|where|exists)\]=)',
             re.IGNORECASE,
         ),
     ),

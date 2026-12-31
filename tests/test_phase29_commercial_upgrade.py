@@ -195,6 +195,7 @@ def test_route_policies_api_and_guard_proxy_enforcement(tmp_path):
         proxy_app = create_guard_app(
             upstream_url="http://any-app:8080",
             upstream_transport=httpx.MockTransport(handler),
+            trusted_proxy_cidrs="*",
         )
         shipper = AsyncRedisLogShipper("redis://unused:6379/0")
         shipper._client = r

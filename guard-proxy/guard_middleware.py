@@ -44,7 +44,10 @@ _JWT_HEADER_ONLY_RE = re.compile(
 
 
 _IPV4_MAPPED_V6_NET = ipaddress.IPv6Network("::ffff:0:0/96")
-_ENCODED_SMUGGLE_RE = re.compile(r"(?:%2f|%5c|%00|\\|\x00)", re.IGNORECASE)
+_ENCODED_SMUGGLE_RE = re.compile(
+    r"(?:%2f|%5c|%00|%25(?:2f|5c|00|2e)|\\|\x00|;)",
+    re.IGNORECASE,
+)
 _ENCODED_DOTDOT_RE = re.compile(r"^(?:\.|%2e)(?:\.|%2e)$", re.IGNORECASE)
 
 
@@ -147,8 +150,21 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
-def mask_body_preview(raw_bytes: bytes, max_bytes: int = 2048) -> str:
-    """Return a redacted, byte-bounded preview of a JSON or form-urlencoded body."""
+def _truncate_head_tail_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    marker = b"...[TRUNCATED]..."
+    if max_bytes <= len(marker) + 2:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    half = (max_bytes - len(marker)) // 2
+    head = encoded[:half].decode("utf-8", errors="ignore")
+    tail = encoded[-half:].decode("utf-8", errors="ignore")
+    return f"{head}...[TRUNCATED]...{tail}"
+
+
+def mask_body_preview(raw_bytes: bytes, max_bytes: int = 4096) -> str:
+    """Return a redacted, head+tail byte-bounded preview of a JSON or form-urlencoded body."""
     if not raw_bytes:
         return ""
     text = raw_bytes.decode("utf-8", errors="replace")
@@ -157,7 +173,7 @@ def mask_body_preview(raw_bytes: bytes, max_bytes: int = 2048) -> str:
         try:
             parsed = json.loads(stripped)
             redacted = _redact_obj(parsed)
-            return _truncate_utf8(
+            return _truncate_head_tail_utf8(
                 json.dumps(redacted, ensure_ascii=False, separators=(",", ":")),
                 max_bytes,
             )
@@ -174,9 +190,9 @@ def mask_body_preview(raw_bytes: bytes, max_bytes: int = 2048) -> str:
                     redacted_parts.append(f"{quote_plus(k)}=***REDACTED***")
                 else:
                     redacted_parts.append(f"{quote_plus(k)}={quote_plus(v)}")
-            return _truncate_utf8("&".join(redacted_parts), max_bytes)
+            return _truncate_head_tail_utf8("&".join(redacted_parts), max_bytes)
 
-    return _truncate_utf8(text, max_bytes)
+    return _truncate_head_tail_utf8(text, max_bytes)
 
 
 class FailOpenBlocklist:
@@ -647,10 +663,10 @@ class FailOpenPolicyStore:
 
     async def match_detail(self, path: str) -> dict[str, Any]:
         await self._refresh_cache()
-        p = normalize_and_validate_path(path or "/") or "/"
+        p_low = (normalize_and_validate_path(path or "/") or "/").lower()
         for item in self._detail_cache:
-            prefix = item["path_prefix"]
-            if prefix == "/" or p == prefix or p.startswith(prefix + "/"):
+            pref_low = item["path_prefix"].lower()
+            if pref_low == "/" or p_low == pref_low or p_low.startswith(pref_low + "/"):
                 return item
         return {
             "path_prefix": "",
@@ -718,11 +734,11 @@ def evaluate_custom_rules(
             candidates = [method_lower]
             pat = pattern.strip().lower()
         else:  # field == "path"
-            candidates = [norm_path]
+            candidates = [norm_path.lower()]
             if match_type in ("exact", "prefix") and pattern.startswith("/"):
-                pat = normalize_and_validate_path(pattern) or pattern
+                pat = (normalize_and_validate_path(pattern) or pattern).lower()
             else:
-                pat = pattern
+                pat = pattern.lower()
 
         if match_type == "exact":
             matched = any(c == pat for c in candidates)
@@ -1191,6 +1207,7 @@ class AdaptiveTarpit:
         is_canary: bool = False,
         now: float | None = None,
     ) -> int:
+        client_ip = canonicalize_ip(client_ip)
         ts = time.monotonic() if now is None else now
         if is_canary:
             self._add_strike(client_ip, ts, 3)
@@ -1218,6 +1235,7 @@ class AdaptiveTarpit:
         status_code: int,
         is_canary: bool = False,
     ) -> int:
+        client_ip = canonicalize_ip(client_ip)
         local_strikes = self.record_outcome(client_ip, status_code, is_canary=is_canary)
         if not self.enabled or self._client is None:
             return local_strikes
@@ -1270,6 +1288,7 @@ class AdaptiveTarpit:
     async def maybe_delay(self, client_ip: str) -> float:
         if not self.enabled:
             return 0.0
+        client_ip = canonicalize_ip(client_ip)
         strikes = self._prune_strikes(client_ip, time.monotonic())
         if self._client is not None:
             strike_key = f"{self.redis_prefix}:strikes:{client_ip}"

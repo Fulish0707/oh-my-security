@@ -2,6 +2,46 @@
 
 All notable milestones for **oh-my-security** — a self-hosted, air-gapped API security proxy and local AI analyzer.
 
+## [2.5.0] — 5-Cycle Adversarial Security Audit & Hardening (Phases 46–50)
+
+### Security
+- **Cycle 1 (Phase 46):** Closed `TRUSTED_PROXY_CIDRS="*"` XFF whitelist bypass (default `""`), switched `mask_body_preview` to `4 KB` head+tail truncation, blocked benign/low-risk verdicts from entering `SLMVerdictCache`, tracked `client_ip` sliding windows in parallel with `x-user-id`/`x-session-id`, added per-username login lockout (`15 / 5m`), enforced `Sec-Fetch-Site` + `Referer` CSRF checks, stripped inbound internal signal headers in `guard-proxy`, and added a 3s probe cache to `/api/health/stack`.
+- **Cycle 2 (Phase 47):** Made route policy/rate-limit/custom-path matching case-insensitive, rejected double-encoded (`%252f`/`%252e`/`%2500`) and matrix-parameter (`;`) path smuggling, stripped route-override headers (`X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-Host`, `X-Forwarded-Prefix`), and hardened SSRF checks against NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4, Teredo, and embedded URL credentials.
+- **Cycle 3 (Phase 48):** Sanitized `request_id` and `timestamp` inside SLM prompt context, expanded OWASP detection (`[::1]`/`[::ffff:...]`/`[64:ff9b:...]`/`host.docker.internal`/`dict://` SSRF, `; id` / `python3 -c` CMDi, `<details ontoggle>` / `data:text/html` XSS, and `nosql_injection`), and replaced `IncidentLedger` retention `NOT IN` scan with indexed `<= OFFSET`.
+- **Cycle 4 (Phase 49):** Deferred `guard-proxy` request body streaming until *after* inline enforcement (blocked/rate-limited/decoy/canary requests never buffer bodies) and rejected invalid/negative `Content-Length` (`400`); capped login/password inputs (`<= 256` chars) against PBKDF2 CPU-DoS; added `Cache-Control: no-store` on login, token creation, and config export; bounded `AutoContainmentGuard._local_recidivism` LRU.
+- **Cycle 5 (Phase 50):** Capped concurrent WebSocket connections (`_MAX_WS_CONNECTIONS=32`), escaped leading-whitespace/newline CSV formula payloads, canonicalized IPv4-mapped IPv6 inside `AdaptiveTarpit`, and hardened Nginx (`server_tokens off;`, `client_max_body_size 1m;`, `Permissions-Policy`).
+
+## [2.4.0] — Speed & Accuracy Engine Upgrade (Phase 45)
+
+### Added / Changed
+- **Generic Path-Template Normalization (`blue-core/tier1_filter.py`):**
+  - Added `normalize_endpoint_template()`, `is_pii_endpoint()`, `extract_resource_id()`, and `is_auth_endpoint()` so ID enumeration, pagination scraping, and credential-spray detection work across arbitrary REST apps (`/api/v2/users/{id}`, `/orders/{uuid}`, `/oauth/token`), not just hardcoded demo paths.
+- **Decoupled Tier 1 / Tier 3 Queue & SLM Verdict Cache (`blue-core/worker.py`, `config.py`):**
+  - Split Tier 1 ingestion from Tier 3 GPU analysis using a bounded `asyncio.PriorityQueue` (`TIER3_QUEUE_MAXSIZE`, 2 consumer tasks) so slow ~2s SLM calls never stall Tier 1 throughput.
+  - Added `SLMVerdictCache` (bounded TTL/LRU cache keyed by normalized route template, token signature, status class, and reason kinds) that rewrites `proposed_rule` to the current attacker IP and never caches prompt-injection or tokenless behavioral events.
+- **Fire-and-Forget Proxy Telemetry (`guard-proxy/guard_app.py`):**
+  - Added `AsyncTelemetryDispatcher` (bounded background queue with graceful shutdown drain) so custom rule hit counts and tarpit outcome writes never block the request hot path.
+
+## [2.3.0] — Open-Source Readiness Pack (Phase 44)
+
+### Added
+- **Governance & Trust Files:** Added official Apache-2.0 `LICENSE`, `SECURITY.md` (Threat Model, explicit non-goals, Kerckhoffs's Principle hardening guide), and `CONTRIBUTING.md`.
+- **External Detection & Knowledge Pack Loader (`blue-core/pack_loader.py`):**
+  - Fail-open JSON pack loader (`RULE_PACKS_DIR`) with idempotent, non-clobbering Redis seeding for `custom_rules`, `route_policies`, and private `canaries`, plus optional `extra_docs` seeding into Qdrant via `rag/loader.py`.
+  - Added `PATCH` to `CORSMiddleware` `allow_methods` and `deploy/packs/example-pack.json`.
+- **Standalone CPU-First Compose (`deploy/docker-compose.standalone.yml`):**
+  - Core barrier stack without demo `target-api` or `red-agent`, CPU-only by default (`ENABLE_TIER2_TIER3=false`), with `qdrant` and `llama-server` gated under `--profile llm`.
+
+## [2.2.0] — Custom Rule Lifecycle, Hit Telemetry & Reordering (Phase 43)
+
+### Added
+- **Rule Lifecycle & Reordering APIs (`blue-core/api.py`):**
+  - Added `PATCH /api/rules/{id}` (in-place edit & enable/disable toggle), `POST /api/rules/reorder` (priority precedence), `POST /api/rules/{id}/reset-hits`, and automatic hit cleanup on `DELETE`.
+- **Race-Free Hit Telemetry & Prometheus Export (`guard-proxy`, `metrics_exporter.py`):**
+  - Stored per-rule hit counts in a separate Redis hash (`soc:custom_rules:hits`) via fail-open atomic `HINCRBY`, merged on `GET /api/rules`, stripped from `/api/config/export`, and exported as `ohmysec_custom_rule_hits_total`.
+- **Console v2 Custom Rules Controls (`AccessControlPage.tsx`):**
+  - Added Priority (`#1..#N`), clickable Enabled/Disabled pill (dims disabled rows), `Hits` counter with reset button, and Move Up / Move Down reorder controls (all disabled for `viewer` RBAC).
+
 ## [2.1.0] — Observability & SIEM Export Pack (Phase 42)
 
 ### Added

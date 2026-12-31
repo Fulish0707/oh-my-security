@@ -255,6 +255,7 @@ def test_guard_proxy_serves_synthetic_decoy_without_hitting_upstream():
     app = create_guard_app(
         upstream_url="http://real-app:8000",
         upstream_transport=httpx.MockTransport(handler),
+        trusted_proxy_cidrs="*",
     )
     fake_redis = _FakeRedis()
     now = datetime.now(timezone.utc)

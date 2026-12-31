@@ -1,9 +1,10 @@
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import ipaddress
 import logging
 import os
-from typing import Any
+from typing import Any, Callable, Coroutine
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
@@ -57,6 +58,21 @@ HOP_BY_HOP_HEADERS = frozenset(
         "transfer-encoding",
         "upgrade",
         "content-length",
+    }
+)
+
+INTERNAL_SIGNAL_HEADERS = frozenset(
+    {
+        "x-canary-hit",
+        "x-authz-mismatch",
+        "x-route-policy",
+        "x-custom-rule",
+        "x-deception-sandbox",
+        "x-rate-limit",
+        "x-original-url",
+        "x-rewrite-url",
+        "x-forwarded-host",
+        "x-forwarded-prefix",
     }
 )
 
@@ -191,6 +207,66 @@ def _is_whitelisted_ip(
     return any(addr.version == net.version and addr in net for net in nets)
 
 
+class AsyncTelemetryDispatcher:
+    """Bounded fire-and-forget background task queue for non-critical proxy telemetry writes."""
+
+    def __init__(self, maxsize: int = 1024, drain_timeout: float = 0.25) -> None:
+        self.maxsize = max(1, int(maxsize))
+        self.drain_timeout = max(0.0, float(drain_timeout))
+        self._queue: asyncio.Queue[Callable[[], Coroutine[Any, Any, Any]]] | None = None
+        self._task: asyncio.Task[None] | None = None
+        self.dropped: int = 0
+
+    async def start(self) -> None:
+        if self._task is not None:
+            return
+        self._queue = asyncio.Queue(maxsize=self.maxsize)
+        self._task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        assert self._queue is not None
+        while True:
+            factory = await self._queue.get()
+            try:
+                await factory()
+            except asyncio.CancelledError:
+                self._queue.task_done()
+                raise
+            except Exception:
+                pass
+            else:
+                self._queue.task_done()
+
+    def enqueue_nowait(
+        self, coro_factory: Callable[[], Coroutine[Any, Any, Any]]
+    ) -> bool:
+        if self._queue is None or self._task is None or self._task.done():
+            self.dropped += 1
+            return False
+        try:
+            self._queue.put_nowait(coro_factory)
+            return True
+        except asyncio.QueueFull:
+            self.dropped += 1
+            return False
+
+    async def stop(self) -> None:
+        if self._task is None:
+            return
+        if self._queue is not None and not self._queue.empty() and self.drain_timeout > 0:
+            try:
+                await asyncio.wait_for(self._queue.join(), timeout=self.drain_timeout)
+            except (asyncio.TimeoutError, Exception):
+                pass
+        self._task.cancel()
+        try:
+            await self._task
+        except (asyncio.CancelledError, Exception):
+            pass
+        self._task = None
+        self._queue = None
+
+
 def create_guard_app(
     *,
     upstream_url: str | None = None,
@@ -284,7 +360,7 @@ def create_guard_app(
     cfg_trusted_proxies = (
         trusted_proxy_cidrs
         if trusted_proxy_cidrs is not None
-        else os.getenv("TRUSTED_PROXY_CIDRS", "*")
+        else os.getenv("TRUSTED_PROXY_CIDRS", "")
     )
     cfg_whitelist_nets = _parse_whitelist_nets(whitelist_cidrs)
     cfg_canary_paths = (
@@ -364,6 +440,8 @@ def create_guard_app(
                 redis_url=cfg_redis_url,
                 redis_password=cfg_redis_password,
             )
+        if getattr(app_instance.state, "telemetry", None) is None:
+            app_instance.state.telemetry = AsyncTelemetryDispatcher()
         http_client = httpx.AsyncClient(
             base_url=cfg_upstream_url,
             timeout=httpx.Timeout(cfg_timeout),
@@ -372,6 +450,7 @@ def create_guard_app(
         )
         app_instance.state.http_client = http_client
 
+        await app_instance.state.telemetry.start()
         await app_instance.state.shipper.start()
         await app_instance.state.allowlist.start()
         await app_instance.state.blocklist.start()
@@ -386,6 +465,7 @@ def create_guard_app(
             yield
         finally:
             await http_client.aclose()
+            await app_instance.state.telemetry.stop()
             await app_instance.state.tarpit.stop()
             await app_instance.state.canaries.stop()
             await app_instance.state.rate_limiter.stop()
@@ -446,34 +526,34 @@ def create_guard_app(
                 headers={"X-Request-ID": req_id},
             )
 
-        # F-11: Enforce MAX_BODY_BYTES before buffering into memory
+        # F-11: Validate Content-Length before enforcement; defer streaming until after inline checks
         max_bytes = int(request.app.state.max_body_bytes)
         cl_header = request.headers.get("content-length")
-        if cl_header:
+        if cl_header is not None:
             try:
-                if int(cl_header) > max_bytes:
-                    return JSONResponse(
-                        status_code=413,
-                        content={"detail": "Payload Too Large"},
-                        headers={"X-Request-ID": req_id},
-                    )
+                cl_val = int(cl_header.strip())
             except ValueError:
-                pass
-        chunks: list[bytes] = []
-        total_body = 0
-        async for chunk in request.stream():
-            total_body += len(chunk)
-            if total_body > max_bytes:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "Invalid Content-Length"},
+                    headers={"X-Request-ID": req_id},
+                )
+            if cl_val < 0:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "Invalid Content-Length"},
+                    headers={"X-Request-ID": req_id},
+                )
+            if cl_val > max_bytes:
                 return JSONResponse(
                     status_code=413,
                     content={"detail": "Payload Too Large"},
                     headers={"X-Request-ID": req_id},
                 )
-            chunks.append(chunk)
-        body_bytes = b"".join(chunks)
 
+        body_bytes = b""
         query_params = request.url.query
-        body_preview = mask_body_preview(body_bytes, max_bytes=2048)
+        body_preview = ""
         captured_headers = _capture_headers(request)
         scenario_tag = request.headers.get("x-scenario-tag")
 
@@ -530,7 +610,13 @@ def create_guard_app(
                 rule_action = str(matched_custom.get("action", "")).lower()
                 rule_id = str(matched_custom.get("id", ""))
                 if rule_id:
-                    await custom_rules.record_hit(rule_id)
+                    telemetry = getattr(request.app.state, "telemetry", None)
+                    if telemetry is not None:
+                        telemetry.enqueue_nowait(
+                            lambda rid=rule_id: custom_rules.record_hit(rid)
+                        )
+                    else:
+                        await custom_rules.record_hit(rule_id)
                 captured_headers["x-custom-rule"] = f"{rule_id}:{rule_action}"
                 if rule_action == "allow":
                     enforce = False
@@ -595,7 +681,13 @@ def create_guard_app(
 
         # 3. Canary / Honeypot Trap short-circuit (0% FP attribution, never hits upstream)
         if enforce and await canaries.is_canary(path):
-            await tarpit.record_outcome_async(client_ip, 404, is_canary=True)
+            telemetry = getattr(request.app.state, "telemetry", None)
+            if telemetry is not None:
+                telemetry.enqueue_nowait(
+                    lambda ip=client_ip: tarpit.record_outcome_async(ip, 404, is_canary=True)
+                )
+            else:
+                await tarpit.record_outcome_async(client_ip, 404, is_canary=True)
             status = 403 if path.lower().endswith("/admin/export") else 404
             detail = "Forbidden" if status == 403 else "Not found"
             resp = JSONResponse(
@@ -607,8 +699,26 @@ def create_guard_app(
             _ship(status, len(resp.body))
             return resp
 
-        # 4. Forward to arbitrary HTTP upstream (strip static + dynamic Connection hop-by-hop headers)
-        req_strip = HOP_BY_HOP_HEADERS | _extract_dynamic_hop_headers(request.headers) | {"x-canary-hit"}
+        # 4. Stream body only for requests passing inline enforcement, then forward upstream
+        chunks: list[bytes] = []
+        total_body = 0
+        async for chunk in request.stream():
+            total_body += len(chunk)
+            if total_body > max_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": "Payload Too Large"},
+                    headers={"X-Request-ID": req_id},
+                )
+            chunks.append(chunk)
+        body_bytes = b"".join(chunks)
+        body_preview = mask_body_preview(body_bytes, max_bytes=4096)
+
+        req_strip = (
+            HOP_BY_HOP_HEADERS
+            | _extract_dynamic_hop_headers(request.headers)
+            | INTERNAL_SIGNAL_HEADERS
+        )
         fwd_headers: dict[str, str] = {}
         for k, v in request.headers.items():
             if k.lower() in req_strip:
@@ -657,7 +767,16 @@ def create_guard_app(
         resp_headers["X-Request-ID"] = req_id
 
         if enforce and (upstream_resp.status_code >= 500 or upstream_resp.status_code == 401):
-            await tarpit.record_outcome_async(client_ip, upstream_resp.status_code, is_canary=False)
+            telemetry = getattr(request.app.state, "telemetry", None)
+            sc = upstream_resp.status_code
+            if telemetry is not None:
+                telemetry.enqueue_nowait(
+                    lambda ip=client_ip, code=sc: tarpit.record_outcome_async(
+                        ip, code, is_canary=False
+                    )
+                )
+            else:
+                await tarpit.record_outcome_async(client_ip, sc, is_canary=False)
 
         if route_mode != "bypass":
             _ship(upstream_resp.status_code, len(resp_bytes))

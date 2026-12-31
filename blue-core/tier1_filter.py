@@ -15,6 +15,54 @@ from models import RawLogEvent, SlidingWindowFeatures, Tier1Event
 from rag.semantic_guard import get_semantic_guard
 
 _CUSTOMER_ID_RE = re.compile(r"^/api/v1/customers/(\d+)$")
+_UUID_SEG_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_HEX24_SEG_RE = re.compile(r"^[0-9a-fA-F]{24}$")
+_NUMERIC_SEG_RE = re.compile(r"^\d+$")
+_PII_ENDPOINT_RE = re.compile(
+    r"^/(?:api(?:/v\d+)?/)?(?:customers|users|accounts|profiles|patients|members|orders|invoices)(?:/|$)",
+    re.IGNORECASE,
+)
+_RESOURCE_ID_RE = re.compile(
+    r"^/(?:api(?:/v\d+)?/)?(?:customers|users|accounts|profiles|patients|members|orders|invoices|records)/(\d+)$",
+    re.IGNORECASE,
+)
+_AUTH_ENDPOINT_RE = re.compile(
+    r"^/(?:api(?:/v\d+)?/)?(?:auth/)?(?:login|signin|token|oauth/token|sessions)(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def normalize_endpoint_template(endpoint: str) -> str:
+    """Normalize numeric IDs, UUIDs, and 24-hex ObjectIds into generic route templates."""
+    raw = (endpoint or "/").split("?", 1)[0].split("#", 1)[0].strip()
+    if not raw or raw == "/":
+        return "/"
+    parts: list[str] = []
+    for seg in raw.split("/"):
+        if not seg:
+            continue
+        if _NUMERIC_SEG_RE.fullmatch(seg) or _HEX24_SEG_RE.fullmatch(seg):
+            parts.append("{id}")
+        elif _UUID_SEG_RE.fullmatch(seg):
+            parts.append("{uuid}")
+        else:
+            parts.append(seg)
+    return "/" + "/".join(parts) if parts else "/"
+
+
+def is_pii_endpoint(endpoint: str) -> bool:
+    return bool(_PII_ENDPOINT_RE.match(endpoint or ""))
+
+
+def extract_resource_id(endpoint: str) -> int | None:
+    m = _RESOURCE_ID_RE.match(endpoint or "")
+    return int(m.group(1)) if m else None
+
+
+def is_auth_endpoint(endpoint: str) -> bool:
+    return bool(_AUTH_ENDPOINT_RE.match(endpoint or ""))
 CANARY_ENDPOINTS = frozenset(
     {
         "/api/v1/admin/export",
@@ -142,9 +190,9 @@ class SlidingWindowTracker:
 
     def record_and_compute(self, event: RawLogEvent) -> SlidingWindowFeatures:
         ts = _parse_ts(event.timestamp)
-        is_pii = event.endpoint.startswith("/api/v1/customers")
+        is_pii = is_pii_endpoint(event.endpoint)
         is_4xx = 400 <= event.status_code < 500
-        is_auth_401 = event.endpoint == "/api/v1/auth/login" and event.status_code == 401
+        is_auth_401 = is_auth_endpoint(event.endpoint) and event.status_code == 401
 
         offset_values: tuple[str, ...] = ()
         if is_pii and event.query_params:
@@ -153,29 +201,95 @@ class SlidingWindowTracker:
                 # Use effective last offset and retain all values when HPP duplicates exist (B3-FN-03)
                 offset_values = tuple(qs["offset"]) if len(qs["offset"]) > 1 else (qs["offset"][-1],)
 
-        customer_id: int | None = None
-        m_cid = _CUSTOMER_ID_RE.match(event.endpoint)
-        if m_cid:
-            customer_id = int(m_cid.group(1))
+        customer_id = extract_resource_id(event.endpoint)
 
         actor_key = _resolve_actor_key(event)
-        bucket = self._get_or_create_deque(self._buckets, actor_key)
-        bucket.append(
-            _WindowEntry(
-                ts=ts,
-                is_pii_endpoint=is_pii,
-                response_bytes=event.response_size_bytes,
-                is_4xx=is_4xx,
-                is_auth_401=is_auth_401,
-                offset_values=offset_values,
-                customer_id=customer_id,
-            )
+        entry_obj = _WindowEntry(
+            ts=ts,
+            is_pii_endpoint=is_pii,
+            response_bytes=event.response_size_bytes,
+            is_4xx=is_4xx,
+            is_auth_401=is_auth_401,
+            offset_values=offset_values,
+            customer_id=customer_id,
         )
-
-        # Evict entries older than 5 minutes
         cutoff_5m = ts - self.WINDOW_5M
-        while bucket and bucket[0].ts < cutoff_5m:
-            bucket.popleft()
+        cutoff_1m = ts - self.WINDOW_1M
+        cutoff_1h = ts - self.WINDOW_1H
+
+        def _append_and_stat(key: str) -> tuple[int, int, int, float, int, int, int, int, int]:
+            b = self._get_or_create_deque(self._buckets, key)
+            b.append(entry_obj)
+            while b and b[0].ts < cutoff_5m:
+                b.popleft()
+            o1h = self._get_or_create_deque(self._offsets_1h, key)
+            for off in offset_values:
+                o1h.append((ts, off))
+            while o1h and o1h[0][0] < cutoff_1h:
+                o1h.popleft()
+            c1h = self._get_or_create_deque(self._customer_ids_1h, key)
+            if customer_id is not None:
+                c1h.append((ts, customer_id))
+            while c1h and c1h[0][0] < cutoff_1h:
+                c1h.popleft()
+            r1m = 0
+            r5m = len(b)
+            pii_b = 0
+            c4 = 0
+            a401 = 0
+            offs: set[str] = set()
+            cids: set[int] = set()
+            for e in b:
+                if e.ts >= cutoff_1m:
+                    r1m += 1
+                    if e.is_auth_401:
+                        a401 += 1
+                if e.is_pii_endpoint:
+                    pii_b += e.response_bytes
+                if e.is_4xx:
+                    c4 += 1
+                for off in e.offset_values:
+                    offs.add(off)
+                if e.customer_id is not None:
+                    cids.add(e.customer_id)
+            err_r = round(c4 / r5m, 4) if r5m > 0 else 0.0
+            return (
+                r1m,
+                r5m,
+                pii_b,
+                err_r,
+                len(offs),
+                len(cids),
+                a401,
+                len({off for _, off in o1h}),
+                len({cid for _, cid in c1h}),
+            )
+
+        a_stats = _append_and_stat(actor_key)
+        # Always evaluate client_ip in parallel so rotating x-user-id/x-session-id cannot evade windows
+        if actor_key != event.client_ip:
+            ip_stats = _append_and_stat(event.client_ip)
+            req_1m = max(a_stats[0], ip_stats[0])
+            req_5m = max(a_stats[1], ip_stats[1])
+            cumulative_pii = max(a_stats[2], ip_stats[2])
+            error_ratio = max(a_stats[3], ip_stats[3])
+            unique_offsets_5m = max(a_stats[4], ip_stats[4])
+            unique_customer_ids_5m = max(a_stats[5], ip_stats[5])
+            auth_401_1m = max(a_stats[6], ip_stats[6])
+            unique_offsets_1h = max(a_stats[7], ip_stats[7])
+            unique_customer_ids_1h = max(a_stats[8], ip_stats[8])
+        else:
+            (
+                req_1m,
+                req_5m,
+                cumulative_pii,
+                error_ratio,
+                unique_offsets_5m,
+                unique_customer_ids_5m,
+                auth_401_1m,
+                unique_offsets_1h,
+                unique_customer_ids_1h,
+            ) = a_stats
 
         # Global (IP-agnostic) PII offset tracking defeats XFF IP-rotation scraping (RT-02)
         for off in offset_values:
@@ -193,60 +307,20 @@ class SlidingWindowTracker:
         seq_run_30s = _longest_arithmetic_run({cid for _, cid in self._global_customer_ids})
 
         # Global auth 401 tracking (60s) catches distributed password spraying (FN-06)
-        cutoff_1m = ts - self.WINDOW_1M
         if is_auth_401:
             self._global_auth_401.append(ts)
         while self._global_auth_401 and self._global_auth_401[0] < cutoff_1m:
             self._global_auth_401.popleft()
         global_auth_401_1m = len(self._global_auth_401)
 
-        # Long-horizon (1h) per-actor offset & customer ID tracking (Phase 16/17)
-        cutoff_1h = ts - self.WINDOW_1H
-        off_1h_q = self._get_or_create_deque(self._offsets_1h, actor_key)
-        for off in offset_values:
-            off_1h_q.append((ts, off))
-        while off_1h_q and off_1h_q[0][0] < cutoff_1h:
-            off_1h_q.popleft()
-        unique_offsets_1h = len({off for _, off in off_1h_q})
-
-        cid_1h_q = self._get_or_create_deque(self._customer_ids_1h, actor_key)
-        if customer_id is not None:
-            cid_1h_q.append((ts, customer_id))
-        while cid_1h_q and cid_1h_q[0][0] < cutoff_1h:
-            cid_1h_q.popleft()
-        unique_customer_ids_1h = len({cid for _, cid in cid_1h_q})
-
-        req_1m = 0
-        req_5m = len(bucket)
-        cumulative_pii = 0
-        count_4xx = 0
-        auth_401_1m = 0
-        offsets: set[str] = set()
-        customer_ids: set[int] = set()
-
-        for entry in bucket:
-            if entry.ts >= cutoff_1m:
-                req_1m += 1
-                if entry.is_auth_401:
-                    auth_401_1m += 1
-            if entry.is_pii_endpoint:
-                cumulative_pii += entry.response_bytes
-            if entry.is_4xx:
-                count_4xx += 1
-            for off in entry.offset_values:
-                offsets.add(off)
-            if entry.customer_id is not None:
-                customer_ids.add(entry.customer_id)
-
-        error_ratio = round(count_4xx / req_5m, 4) if req_5m > 0 else 0.0
         return SlidingWindowFeatures(
             req_count_1m=req_1m,
             req_count_5m=req_5m,
             cumulative_pii_bytes_5m=cumulative_pii,
             error_4xx_ratio_5m=error_ratio,
-            unique_offsets_5m=len(offsets),
+            unique_offsets_5m=unique_offsets_5m,
             global_unique_offsets_5m=global_unique_offsets,
-            unique_customer_ids_5m=len(customer_ids),
+            unique_customer_ids_5m=unique_customer_ids_5m,
             sequential_customer_id_run_30s=seq_run_30s,
             auth_401_count_1m=auth_401_1m,
             global_auth_401_count_1m=global_auth_401_1m,
@@ -380,7 +454,7 @@ class Tier1Filter:
         if features.suspicious_tokens:
             tier1_reasons.append(f"suspicious_tokens:{','.join(features.suspicious_tokens)}")
         if (
-            event.endpoint.startswith("/api/v1/customers")
+            is_pii_endpoint(event.endpoint)
             and event.response_size_bytes > self.cfg.pii_response_bytes_threshold
         ):
             tier1_reasons.append(f"large_pii_response:{event.response_size_bytes}")
@@ -393,14 +467,14 @@ class Tier1Filter:
         if window.unique_offsets_1h >= self.cfg.long_unique_offsets_1h_threshold:
             tier1_reasons.append(f"slow_pagination_scraping_1h:{window.unique_offsets_1h}")
         if (
-            event.endpoint.startswith("/api/v1/customers")
+            is_pii_endpoint(event.endpoint)
             and any(v != "0" for v in offset_vals)
             and window.global_unique_offsets_5m >= self.cfg.global_unique_offsets_5m_threshold
         ):
             tier1_reasons.append(
                 f"distributed_pagination_scraping:{window.global_unique_offsets_5m}"
             )
-        if _CUSTOMER_ID_RE.match(event.endpoint):
+        if extract_resource_id(event.endpoint) is not None:
             if window.unique_customer_ids_5m >= self.cfg.unique_customer_ids_5m_threshold:
                 tier1_reasons.append(f"customer_id_enum:{window.unique_customer_ids_5m}")
             if window.unique_customer_ids_1h >= self.cfg.long_unique_customer_ids_1h_threshold:
@@ -412,7 +486,7 @@ class Tier1Filter:
                 tier1_reasons.append(
                     f"sequential_id_enum:{window.sequential_customer_id_run_30s}"
                 )
-        if event.endpoint == "/api/v1/auth/login" and event.status_code == 401:
+        if is_auth_endpoint(event.endpoint) and event.status_code == 401:
             if window.auth_401_count_1m >= self.cfg.auth_401_1m_threshold:
                 tier1_reasons.append(f"auth_bruteforce_1m:{window.auth_401_count_1m}")
             if window.global_auth_401_count_1m >= self.cfg.global_auth_401_1m_threshold:
@@ -449,9 +523,9 @@ class Tier1Filter:
             risk_delta += 30.0
         if event.status_code >= 500:
             risk_delta += 25.0
-        if _CUSTOMER_ID_RE.match(event.endpoint) and event.status_code == 404:
+        if extract_resource_id(event.endpoint) is not None and event.status_code == 404:
             risk_delta += 12.0
-        if event.endpoint == "/api/v1/auth/login" and event.status_code == 401:
+        if is_auth_endpoint(event.endpoint) and event.status_code == 401:
             risk_delta += 8.0
 
         window.actor_risk_score = self.tracker.update_actor_risk(

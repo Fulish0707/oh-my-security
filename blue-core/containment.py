@@ -1,4 +1,4 @@
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 import hashlib
 import ipaddress
@@ -34,6 +34,7 @@ _DETERMINISTIC_EXPLOIT_TOKENS = frozenset(
         "ssti_template",
         "xss_script_payload",
         "jwt_alg_none_tamper",
+        "nosql_injection",
     }
 )
 
@@ -75,6 +76,7 @@ class AutoContainmentGuard:
         runtime_settings_key: str = "soc:settings",
         settings_cache_ttl: float = 5.0,
         auto_rollback_mixed_threshold: int = 3,
+        max_local_recidivism: int = 10000,
         ledger: Any | None = None,
     ) -> None:
         self.enabled = enabled
@@ -103,11 +105,12 @@ class AutoContainmentGuard:
         self.settings_cache_ttl = max(0.0, float(settings_cache_ttl))
         self._settings_cache_ts: float = -1e9
         self.auto_rollback_mixed_threshold = max(0, int(auto_rollback_mixed_threshold))
+        self.max_local_recidivism = max(1, int(max_local_recidivism))
         self.ledger = ledger
 
         self._recent_blocks: deque[float] = deque()
         self._mixed_ip_hits: deque[tuple[float, str]] = deque()
-        self._local_recidivism: dict[str, tuple[int, float]] = {}
+        self._local_recidivism: OrderedDict[str, tuple[int, float]] = OrderedDict()
 
     def _has_deterministic_trigger(self, event: Tier1Event) -> bool:
         if event.prompt_injection_detected:
@@ -272,6 +275,9 @@ class AutoContainmentGuard:
             return max(1, count)
         count += 1
         self._local_recidivism[ip_str] = (count, now_epoch + self.recidivism_window_seconds)
+        self._local_recidivism.move_to_end(ip_str)
+        while len(self._local_recidivism) > self.max_local_recidivism:
+            self._local_recidivism.popitem(last=False)
         return count
 
     async def _activate_deception(

@@ -1,12 +1,32 @@
 # Progress Log — oh-my-security
 
-Current version: **`v2.1.0`** (Phases 1–42) · **165/165** unit/integration tests · **6/6** Playwright browser E2E tests · Live GPU benchmark: **100%** recall, **0.00%** FPR, **0.244 ms** benign mean, **1,967.7 ms** escalated GPU mean, `0` DLQ.
+Current version: **`v2.5.0`** (Phases 1–50) · **196/196** unit/integration tests · **6/6** Playwright browser E2E tests · Live GPU benchmark: **100%** recall, **0.00%** FPR, **0.244 ms** benign mean, **1,967.7 ms** escalated GPU mean, `0` DLQ.
 
 For setup and deployment, see [README.md](README.md) and [docs/OPERATOR_QUICKSTART.md](docs/OPERATOR_QUICKSTART.md).
 
 ---
 
 ## Release History
+
+### v2.5.0 — 5-Cycle Adversarial Security Audit & Hardening *(Phases 46–50)*
+- Completed 5 consecutive source-level reverse-engineering & hardening cycles covering 22 findings across `guard-proxy`, `blue-core`, `url_safety`, `feature_extractor`, `containment`, `ledger`, `api`, and `soc-dashboard` Nginx.
+- Key closures: default `TRUSTED_PROXY_CIDRS=""`, `4 KB` head+tail body preview, malicious-only `SLMVerdictCache`, parallel IP+actor windows, per-username login lockout, `Sec-Fetch-Site`/Referer CSRF, case-insensitive + double-encoded/`;` path smuggling defense, route-override header stripping, NAT64/6to4/Teredo/userinfo SSRF defense, `nosql_injection` + expanded SSRF/CMDi/XSS rules, deferred body streaming + `Content-Length` validation, PBKDF2 length cap + `no-store` headers, bounded recidivism LRU, WebSocket cap (`32`), whitespace CSV escaping, IPv6-mapped tarpit canonicalization, and Nginx `server_tokens off` + `Permissions-Policy`.
+- Verified: **`196/196`** Python tests (20 new regression tests in `test_phase46..50`) · **`6/6`** Playwright E2E (`9.83s`) · live Nginx headers verified.
+
+### v2.4.0 — Speed & Accuracy Engine Upgrade *(Phase 45)*
+- Added generic endpoint template normalization and route classifiers (`normalize_endpoint_template`, `is_pii_endpoint`, `extract_resource_id`, `is_auth_endpoint`) in `blue-core/tier1_filter.py` so detection works on arbitrary REST apps.
+- Decoupled Tier 1 ingestion from Tier 3 GPU processing via `asyncio.PriorityQueue` (2 background workers) and added bounded TTL/LRU `SLMVerdictCache` (never caches PI or tokenless behavioral events; rewrites `proposed_rule` per attacker IP).
+- Offloaded `guard-proxy` rule-hit and tarpit outcome Redis writes to `AsyncTelemetryDispatcher` off the hot path with graceful shutdown drain.
+- Verified: **`176/176`** Python tests · **`6/6`** Playwright E2E (`9.70s`, 4/4 services `UP`).
+
+### v2.3.0 — Open-Source Readiness Pack *(Phase 44)*
+- Added official Apache-2.0 `LICENSE`, `SECURITY.md` (Threat Model & Kerckhoffs's Principle hardening), and `CONTRIBUTING.md`.
+- Added fail-open external detection pack loader (`blue-core/pack_loader.py`, `RULE_PACKS_DIR`) with non-clobbering Redis seeding and Qdrant `extra_docs` support, plus `deploy/packs/example-pack.json` and `deploy/docker-compose.standalone.yml` (CPU-first, optional `--profile llm`).
+- Added `PATCH` to `CORSMiddleware` `allow_methods`. Added `LICENSE`/`SECURITY.md`/`CONTRIBUTING.md` to `tests/Dockerfile.test`.
+
+### v2.2.0 — Custom Rule Lifecycle, Hit Telemetry & Reordering *(Phase 43)*
+- Added `PATCH /api/rules/{id}`, `POST /api/rules/reorder`, `POST /api/rules/{id}/reset-hits`, race-free `soc:custom_rules:hits` counter in `guard-proxy`, `ohmysec_custom_rule_hits_total` Prometheus metric, and Console v2 Priority / Status toggle / Hits / Move Up-Down controls.
+- Verified live: `POST` rule → `guard-proxy` hit (`HITS=1`) → `PATCH enabled=false` → `/metrics` contains `ohmysec_custom_rule_hits_total` → `DELETE` cleanup.
 
 ### v2.1.0 — Observability & SIEM Export Pack *(Phase 42)*
 - Added stdlib Prometheus `GET /metrics` (auth-gated, `viewer`-token friendly) exporting stream counts, noise cut ratio, active blocks/decoys/rules, circuit breaker, consumer-group lag (`XPENDING`), posture score, component health, ledger action counters, and SLM latency/warmup fallbacks.

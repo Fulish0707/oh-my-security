@@ -90,8 +90,8 @@ def build_analysis_messages(
 
     # Deliberately omit scenario_tag to prevent benchmark label leakage.
     sanitized_context = {
-        "request_id": event.request_id,
-        "timestamp": event.timestamp,
+        "request_id": _sanitize_for_prompt(event.request_id or "", 64),
+        "timestamp": _sanitize_for_prompt(event.timestamp or "", 40),
         "client_ip": _sanitize_for_prompt(event.client_ip or "", 64),
         "method": _sanitize_for_prompt(event.method or "", 16),
         "endpoint": _sanitize_for_prompt(event.endpoint or "", 256),

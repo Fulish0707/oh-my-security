@@ -32,6 +32,7 @@ _HIGH_CONFIDENCE_OWASP_TOKENS = frozenset(
         "ssti_template",
         "xss_script_payload",
         "jwt_alg_none_tamper",
+        "nosql_injection",
     }
 )
 

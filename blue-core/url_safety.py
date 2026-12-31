@@ -31,6 +31,8 @@ _BLOCKED_INTERNAL_HOSTS = frozenset(
 
 _IPV4_MAPPED_V6_NET = ipaddress.IPv6Network("::ffff:0:0/96")
 _CGNAT_V4_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_NAT64_V6_NET = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_V6_NET = ipaddress.IPv6Network("64:ff9b:1::/48")
 
 
 def _parse_allow_cidrs(
@@ -68,6 +70,16 @@ def _is_disallowed_ip(
     unwrapped = _unwrap_ip(addr)
     if any(unwrapped.version == net.version and unwrapped in net for net in allowed_nets):
         return False
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr in _NAT64_V6_NET or addr in _NAT64_LOCAL_V6_NET:
+            return True
+        if addr.sixtofour is not None and _is_disallowed_ip(addr.sixtofour, allowed_nets):
+            return True
+        if addr.teredo is not None and (
+            _is_disallowed_ip(addr.teredo[0], allowed_nets)
+            or _is_disallowed_ip(addr.teredo[1], allowed_nets)
+        ):
+            return True
     is_cgnat = isinstance(unwrapped, ipaddress.IPv4Address) and unwrapped in _CGNAT_V4_NET
     return bool(
         unwrapped.is_loopback
@@ -96,6 +108,8 @@ def validate_webhook_url(
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("http", "https"):
         raise ValueError("Webhook URL must use http:// or https://")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Webhook URL must not contain embedded credentials")
     try:
         parsed_port = parsed.port
     except ValueError as exc:

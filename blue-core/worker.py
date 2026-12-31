@@ -1,4 +1,5 @@
 import asyncio
+from collections import OrderedDict
 from datetime import datetime, timezone
 import json
 import logging
@@ -23,7 +24,7 @@ from rag.embedder import TextEmbedder
 from rag.loader import seed_knowledge_base
 from rag.retriever import ReadOnlyRAGRetriever
 from siem import SIEMSink
-from tier1_filter import Tier1Filter
+from tier1_filter import Tier1Filter, normalize_endpoint_template
 from url_safety import build_webhook_client, validate_webhook_url
 from validator import PolicyValidator
 
@@ -205,6 +206,69 @@ async def _record_telemetry(
         pass
 
 
+class SLMVerdictCache:
+    """Bounded TTL/LRU cache for repeated deterministic exploit payloads (never caches PI or tokenless events)."""
+
+    def __init__(self, ttl_seconds: float = 60.0, maxsize: int = 512) -> None:
+        self.ttl_seconds = max(0.0, float(ttl_seconds))
+        self.maxsize = max(1, int(maxsize))
+        self._store: OrderedDict[
+            tuple[str, tuple[str, ...], int, tuple[str, ...]],
+            tuple[float, SLMVerdict],
+        ] = OrderedDict()
+        self.hits: int = 0
+        self.misses: int = 0
+
+    @staticmethod
+    def make_key(
+        event: Tier1Event,
+    ) -> tuple[str, tuple[str, ...], int, tuple[str, ...]] | None:
+        if event.prompt_injection_detected or not event.features.suspicious_tokens:
+            return None
+        return (
+            normalize_endpoint_template(event.endpoint),
+            tuple(sorted(set(event.features.suspicious_tokens))),
+            int(event.status_code // 100),
+            tuple(sorted({r.split(":", 1)[0] for r in event.tier1_reasons})),
+        )
+
+    def get(self, event: Tier1Event) -> SLMVerdict | None:
+        if self.ttl_seconds <= 0:
+            return None
+        key = self.make_key(event)
+        if key is None:
+            return None
+        entry = self._store.get(key)
+        if entry is None:
+            self.misses += 1
+            return None
+        ts, verdict = entry
+        if (time.monotonic() - ts) > self.ttl_seconds:
+            self._store.pop(key, None)
+            self.misses += 1
+            return None
+        self._store.move_to_end(key)
+        self.hits += 1
+        cloned = verdict.model_copy(deep=True)
+        if cloned.recommended_action == "BLOCK_IP":
+            cloned.proposed_rule = f"deny {event.client_ip};"
+        return cloned
+
+    def put(self, event: Tier1Event, verdict: SLMVerdict) -> None:
+        if self.ttl_seconds <= 0:
+            return
+        # Never cache benign or low-risk verdicts (prevents cache-poisoning suppression)
+        if not verdict.is_malicious or int(verdict.risk_score) < 70:
+            return
+        key = self.make_key(event)
+        if key is None:
+            return
+        self._store[key] = (time.monotonic(), verdict.model_copy(deep=True))
+        self._store.move_to_end(key)
+        while len(self._store) > self.maxsize:
+            self._store.popitem(last=False)
+
+
 async def _handle_tier2_tier3(
     client: redis.Redis,
     result: Tier1Event,
@@ -214,8 +278,9 @@ async def _handle_tier2_tier3(
     containment: AutoContainmentGuard | None = None,
     notifier: WebhookNotifier | None = None,
     siem_sink: SIEMSink | None = None,
+    verdict_cache: SLMVerdictCache | None = None,
 ) -> tuple[bool, bool]:
-    """Run Read-Only RAG -> Local SLM (or P2/warmup fast-path) -> Deterministic Validator.
+    """Run Read-Only RAG -> Local SLM (or P2/cache/warmup fast-path) -> Deterministic Validator.
 
     Returns (alert_published, dlq_routed).
     """
@@ -225,6 +290,8 @@ async def _handle_tier2_tier3(
         and not result.prompt_injection_detected
     ):
         verdict = _build_p2_fast_verdict(result)
+    elif (cached := (verdict_cache.get(result) if verdict_cache is not None else None)) is not None:
+        verdict = cached
     else:
         rag_chunks: list[dict[str, Any]] = []
         if retriever is not None:
@@ -240,6 +307,8 @@ async def _handle_tier2_tier3(
                 client,
                 slm_latency_ms=(time.perf_counter() - t_slm) * 1000.0,
             )
+            if verdict_cache is not None:
+                verdict_cache.put(result, verdict)
         except LLMClientError as exc:
             fallback_verdict = _build_warmup_fallback_verdict(result)
             if fallback_verdict is not None:
@@ -516,13 +585,24 @@ async def run_worker() -> None:
     escalated = 0
     alerts_count = 0
     dlq_count = 0
-    tier3_sem = asyncio.Semaphore(2)
+    verdict_cache = SLMVerdictCache(
+        ttl_seconds=settings.slm_verdict_cache_ttl_seconds,
+        maxsize=settings.slm_verdict_cache_maxsize,
+    )
+    tier3_queue: asyncio.PriorityQueue[tuple[int, int, str, Tier1Event]] = (
+        asyncio.PriorityQueue(maxsize=max(16, settings.tier3_queue_maxsize))
+    )
+    _priority_rank = {"P0": 0, "P1": 1, "P2": 2}
+    _enqueue_seq = 0
+    tier3_tasks: list[asyncio.Task[None]] = []
 
-    async def _run_tier2_tier3_bounded(entry_id: str, result: Tier1Event) -> tuple[bool, bool]:
-        async with tier3_sem:
+    async def _tier3_consumer(worker_idx: int) -> None:
+        nonlocal alerts_count, dlq_count
+        while True:
+            _prio, _seq, entry_id, result = await tier3_queue.get()
             try:
                 assert llm_client is not None and validator is not None
-                return await _handle_tier2_tier3(
+                alerted, dlqed = await _handle_tier2_tier3(
                     client,
                     result,
                     retriever,
@@ -531,10 +611,16 @@ async def run_worker() -> None:
                     containment,
                     notifier,
                     siem_sink,
+                    verdict_cache=verdict_cache,
                 )
+                alerts_count += int(alerted)
+                dlq_count += int(dlqed)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                logger.warning("Tier 2/3 processing failed for %s: %s", entry_id, exc)
-                return False, False
+                logger.warning(
+                    "Tier 3 worker-%d failed for %s: %s", worker_idx, entry_id, exc
+                )
             finally:
                 try:
                     await client.xack(
@@ -544,14 +630,20 @@ async def run_worker() -> None:
                     )
                 except Exception as exc:
                     logger.warning("Failed to XACK %s: %s", entry_id, exc)
+                tier3_queue.task_done()
 
     try:
         await ensure_consumer_group(client)
         digest_task = asyncio.create_task(_scheduled_digest_loop(client, ledger, stop_event))
+        if settings.enable_tier2_tier3 and llm_client is not None and validator is not None:
+            tier3_tasks = [
+                asyncio.create_task(_tier3_consumer(i)) for i in range(2)
+            ]
         logger.info(
-            "blue-core worker started (stream=%s -> %s)",
+            "blue-core worker started (stream=%s -> %s, decoupled_tier3=%d)",
             settings.log_stream_key,
             settings.tier1_stream_key,
+            len(tier3_tasks),
         )
 
         while not stop_event.is_set():
@@ -573,7 +665,6 @@ async def run_worker() -> None:
             if not messages:
                 continue
 
-            pending_tier3: list[tuple[str, Tier1Event]] = []
             for _stream_name, entries in messages:
                 for entry_id, fields in entries:
                     deferred_ack = False
@@ -606,12 +697,18 @@ async def run_worker() -> None:
                                 )
                             )
 
-                            if (
-                                settings.enable_tier2_tier3
-                                and llm_client is not None
-                                and validator is not None
-                            ):
-                                pending_tier3.append((entry_id, result))
+                            if tier3_tasks:
+                                _enqueue_seq += 1
+                                item = (
+                                    _priority_rank.get(result.triage_priority, 1),
+                                    _enqueue_seq,
+                                    entry_id,
+                                    result,
+                                )
+                                try:
+                                    tier3_queue.put_nowait(item)
+                                except asyncio.QueueFull:
+                                    await tier3_queue.put(item)
                                 deferred_ack = True
                     except Exception as exc:
                         logger.warning("Failed to process entry %s: %s", entry_id, exc)
@@ -626,26 +723,22 @@ async def run_worker() -> None:
                             except Exception as exc:
                                 logger.warning("Failed to XACK %s: %s", entry_id, exc)
 
-            if pending_tier3:
-                _priority_rank = {"P0": 0, "P1": 1, "P2": 2}
-                pending_tier3.sort(key=lambda item: _priority_rank.get(item[1].triage_priority, 1))
-                outcomes = await asyncio.gather(
-                    *(_run_tier2_tier3_bounded(eid, ev) for eid, ev in pending_tier3)
-                )
-                for alerted, dlqed in outcomes:
-                    alerts_count += int(alerted)
-                    dlq_count += int(dlqed)
-
             if processed % 25 == 0 and processed > 0:
                 logger.info(
-                    "Pipeline stats: processed=%d escalated=%d dropped=%d alerts=%d dlq=%d",
+                    "Pipeline stats: processed=%d escalated=%d dropped=%d alerts=%d dlq=%d cache_hits=%d tier3_q=%d",
                     processed,
                     escalated,
                     processed - escalated,
                     alerts_count,
                     dlq_count,
+                    verdict_cache.hits,
+                    tier3_queue.qsize(),
                 )
     finally:
+        for task in tier3_tasks:
+            task.cancel()
+        if tier3_tasks:
+            await asyncio.gather(*tier3_tasks, return_exceptions=True)
         if digest_task is not None:
             digest_task.cancel()
             try:

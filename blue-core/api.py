@@ -73,7 +73,14 @@ VALID_RULE_ACTIONS = frozenset({"allow", "block", "decoy"})
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 _CUSTOM_RULE_ID_RE = re.compile(r"^cr_[A-Za-z0-9_-]{1,29}$")
 _login_limiter = LoginRateLimiter(max_attempts=5, window_seconds=300.0, max_keys=4096)
-_ENCODED_SMUGGLE_RE = re.compile(r"(?:%2f|%5c|%00|\\|\x00)", re.IGNORECASE)
+_login_user_limiter = LoginRateLimiter(max_attempts=15, window_seconds=300.0, max_keys=1024)
+_stack_probe_cache: dict[str, Any] = {"ts": -1e9, "qdrant": False, "llama": False, "proxy": False}
+_MAX_WS_CONNECTIONS = 32
+_active_ws_connections = 0
+_ENCODED_SMUGGLE_RE = re.compile(
+    r"(?:%2f|%5c|%00|%25(?:2f|5c|00|2e)|\\|\x00|;)",
+    re.IGNORECASE,
+)
 _ENCODED_DOTDOT_RE = re.compile(r"^(?:\.|%2e)(?:\.|%2e)$", re.IGNORECASE)
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _MAX_IMPORT_POLICIES = 200
@@ -233,14 +240,19 @@ def _normalize_route_path(raw_path: str) -> str | None:
 
 
 def _path_matches_prefix(path: str, prefix: str) -> bool:
-    if prefix == "/":
-        return path.startswith("/")
-    return path == prefix or path.startswith(prefix + "/")
+    p_low = path.lower()
+    pref_low = prefix.lower()
+    if pref_low == "/":
+        return p_low.startswith("/")
+    return p_low == pref_low or p_low.startswith(pref_low + "/")
 
 
 def _sanitize_csv_cell(value: Any) -> Any:
-    if isinstance(value, str) and value and value[0] in _CSV_FORMULA_PREFIXES:
-        return "'" + value
+    if isinstance(value, str) and value:
+        if value[0] in _CSV_FORMULA_PREFIXES or value.lstrip(" \t\r\n").startswith(
+            ("=", "+", "-", "@")
+        ):
+            return "'" + value
     return value
 
 
@@ -296,6 +308,19 @@ def _check_cookie_origin(request: Request) -> None:
     origin = request.headers.get("origin")
     if origin is not None and origin.strip() not in settings.cors_allow_origins:
         raise HTTPException(status_code=403, detail="Origin not allowed")
+    sec_fetch_site = request.headers.get("sec-fetch-site")
+    if sec_fetch_site is not None and sec_fetch_site.strip().lower() not in (
+        "same-origin",
+        "none",
+    ):
+        raise HTTPException(status_code=403, detail="Cross-site request blocked")
+    if origin is None:
+        referer = request.headers.get("referer")
+        if referer:
+            parsed = urlparse(referer)
+            ref_origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+            if ref_origin not in settings.cors_allow_origins:
+                raise HTTPException(status_code=403, detail="Referer origin not allowed")
 
 
 def _get_ledger(app: FastAPI) -> IncidentLedger:
@@ -1287,12 +1312,17 @@ async def _load_runtime_settings(client: redis.Redis) -> dict[str, Any]:
 @app.post("/api/auth/login")
 async def auth_login(payload: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
     client_ip = _resolve_request_client_ip(request)
-    rate_key = f"{client_ip}:{payload.username.strip().lower()}"
-    if _login_limiter.is_locked(rate_key):
+    norm_user = payload.username.strip().lower()
+    rate_key = f"{client_ip}:{norm_user}"
+    if _login_limiter.is_locked(rate_key) or _login_user_limiter.is_locked(norm_user):
         raise HTTPException(
             status_code=429,
             detail="Too many failed login attempts. Try again in 5 minutes.",
         )
+    if len(payload.password) > 256 or len(payload.username) > 128:
+        _login_limiter.record_failure(rate_key)
+        _login_user_limiter.record_failure(norm_user)
+        raise HTTPException(status_code=401, detail="Invalid username or password")
     client = _get_redis(app)
     active_admin_hash = await _get_active_admin_hash(client)
     admin_user_ok = secrets.compare_digest(payload.username.strip(), settings.admin_username)
@@ -1319,9 +1349,11 @@ async def auth_login(payload: LoginRequest, request: Request, response: Response
 
     if role is None or matched_user is None:
         _login_limiter.record_failure(rate_key)
+        _login_user_limiter.record_failure(norm_user)
         raise HTTPException(status_code=401, detail="Invalid username or password")
 
     _login_limiter.reset(rate_key)
+    _login_user_limiter.reset(norm_user)
     session_epoch = await _get_session_epoch(client)
     token = create_session_token(
         username=matched_user,
@@ -1341,6 +1373,7 @@ async def auth_login(payload: LoginRequest, request: Request, response: Response
         secure=is_secure,
         path="/",
     )
+    response.headers["Cache-Control"] = "no-store"
     return {"authenticated": True, "username": matched_user, "role": role}
 
 
@@ -1375,6 +1408,9 @@ async def change_password(
             detail="Too many failed password attempts. Try again in 5 minutes.",
         )
     client = _get_redis(app)
+    if len(payload.current_password) > 256:
+        _login_limiter.record_failure(pw_rate_key)
+        raise HTTPException(status_code=401, detail="Current password is incorrect")
     active_admin_hash = await _get_active_admin_hash(client)
     if not verify_password(
         payload.current_password,
@@ -1384,10 +1420,10 @@ async def change_password(
         _login_limiter.record_failure(pw_rate_key)
         raise HTTPException(status_code=401, detail="Current password is incorrect")
     _login_limiter.reset(pw_rate_key)
-    if len(payload.new_password) < 8:
+    if len(payload.new_password) < 8 or len(payload.new_password) > 256:
         raise HTTPException(
             status_code=400,
-            detail="New password must be at least 8 characters",
+            detail="New password must be between 8 and 256 characters",
         )
     new_hash = hash_password(payload.new_password)
     await client.set(settings.admin_hash_key, new_hash)
@@ -1465,6 +1501,7 @@ async def list_api_tokens() -> dict[str, Any]:
 @app.post("/api/auth/tokens")
 async def create_api_token(
     payload: CreateApiTokenRequest,
+    response: Response,
     operator: str = Depends(require_api_key),
 ) -> dict[str, Any]:
     name = (payload.name or "").strip()
@@ -1523,6 +1560,7 @@ async def create_api_token(
         }
     )
     logger.info("Created scoped API token %s (role=%s, by=%s)", key_id, payload.role, operator)
+    response.headers["Cache-Control"] = "no-store"
     return {**_public_token_meta(stored), "token": plaintext}
 
 
@@ -1769,11 +1807,11 @@ def _evaluate_custom_rules_sim(
             candidate = method_lower
             pat = pattern.strip().lower()
         else:
-            candidate = norm_path
+            candidate = norm_path.lower()
             if match_type in ("exact", "prefix") and pattern.startswith("/"):
-                pat = _normalize_route_path(pattern) or pattern
+                pat = (_normalize_route_path(pattern) or pattern).lower()
             else:
-                pat = pattern
+                pat = pattern.lower()
 
         if match_type == "exact":
             matched = candidate == pat
@@ -2454,11 +2492,22 @@ async def get_stack_health() -> dict[str, Any]:
     except Exception:
         redis_ok = False
 
-    qdrant_ok, llama_ok, proxy_ok = await asyncio.gather(
-        _probe_http_ok(f"{settings.qdrant_url.rstrip('/')}/collections/{settings.qdrant_collection}"),
-        _probe_http_ok(f"{settings.llama_server_url.rstrip('/')}/health"),
-        _probe_http_ok(f"{settings.guard_proxy_url.rstrip('/')}/guard/health"),
-    )
+    now_mono = time.monotonic()
+    disable_cache = bool(getattr(app.state, "disable_probe_cache", False))
+    if not disable_cache and (now_mono - float(_stack_probe_cache["ts"])) < 3.0:
+        qdrant_ok = bool(_stack_probe_cache["qdrant"])
+        llama_ok = bool(_stack_probe_cache["llama"])
+        proxy_ok = bool(_stack_probe_cache["proxy"])
+    else:
+        qdrant_ok, llama_ok, proxy_ok = await asyncio.gather(
+            _probe_http_ok(f"{settings.qdrant_url.rstrip('/')}/collections/{settings.qdrant_collection}"),
+            _probe_http_ok(f"{settings.llama_server_url.rstrip('/')}/health"),
+            _probe_http_ok(f"{settings.guard_proxy_url.rstrip('/')}/guard/health"),
+        )
+        _stack_probe_cache["ts"] = now_mono
+        _stack_probe_cache["qdrant"] = qdrant_ok
+        _stack_probe_cache["llama"] = llama_ok
+        _stack_probe_cache["proxy"] = proxy_ok
     dlq_count = int(await client.xlen(settings.dlq_stream_key)) if callable(getattr(client, "xlen", None)) else 0
     consumer_pending = await _fetch_consumer_pending(client)
     telemetry = await _fetch_telemetry(client)
@@ -3312,7 +3361,10 @@ async def export_config(operator: str = Depends(require_api_key)) -> Response:
     return Response(
         content=json.dumps(snapshot, indent=2, ensure_ascii=False),
         media_type="application/json",
-        headers={"Content-Disposition": 'attachment; filename="aegis-config-backup.json"'},
+        headers={
+            "Content-Disposition": 'attachment; filename="aegis-config-backup.json"',
+            "Cache-Control": "no-store",
+        },
     )
 
 
@@ -3608,11 +3660,17 @@ async def websocket_events(websocket: WebSocket) -> None:
         await websocket.close(code=1008, reason="Authentication required")
         return
 
+    global _active_ws_connections
+    if _active_ws_connections >= _MAX_WS_CONNECTIONS:
+        await websocket.close(code=1008, reason="Too many active connections")
+        return
+
     await websocket.accept()
     if client is None:
         await websocket.close(code=1011, reason="Redis unavailable")
         return
 
+    _active_ws_connections += 1
     try:
         first_tick = True
         while True:
@@ -3649,3 +3707,5 @@ async def websocket_events(websocket: WebSocket) -> None:
     except Exception as exc:
         logger.debug("WebSocket closed: %s", exc)
         return
+    finally:
+        _active_ws_connections = max(0, _active_ws_connections - 1)

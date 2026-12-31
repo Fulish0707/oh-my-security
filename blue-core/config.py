@@ -161,6 +161,13 @@ class Settings:
         )
         self.llama_server_url: str = os.getenv("LLAMA_SERVER_URL", "http://llama-server:8080")
         self.llm_timeout_seconds: float = float(os.getenv("LLM_TIMEOUT_SECONDS", "15.0"))
+        self.slm_verdict_cache_ttl_seconds: float = float(
+            os.getenv("SLM_VERDICT_CACHE_TTL_SECONDS", "60.0")
+        )
+        self.slm_verdict_cache_maxsize: int = int(
+            os.getenv("SLM_VERDICT_CACHE_MAXSIZE", "512")
+        )
+        self.tier3_queue_maxsize: int = int(os.getenv("TIER3_QUEUE_MAXSIZE", "256"))
 
         # Deterministic Validator whitelist
         raw_cidrs = os.getenv("WHITELIST_CIDRS", "127.0.0.0/8,::1/128,10.0.0.0/24")

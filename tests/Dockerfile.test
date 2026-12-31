@@ -25,6 +25,10 @@ COPY tests/ /app/tests/
 COPY docker-compose.yml /app/docker-compose.yml
 COPY docker-compose.prod.yml /app/docker-compose.prod.yml
 COPY .env.example /app/.env.example
+COPY LICENSE /app/LICENSE
+COPY SECURITY.md /app/SECURITY.md
+COPY CONTRIBUTING.md /app/CONTRIBUTING.md
+COPY soc-dashboard/nginx.conf.template /app/soc-dashboard/nginx.conf.template
 
 ENV PYTHONPATH=/app/target-api:/app/blue-core:/app/red-agent:/app/guard-proxy:/app
 

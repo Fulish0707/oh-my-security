@@ -394,6 +394,7 @@ def test_f03_path_smuggling_and_segment_boundary_matching():
     app = create_guard_app(
         upstream_url="http://any-app:8080",
         upstream_transport=httpx.MockTransport(handler),
+        trusted_proxy_cidrs="*",
     )
     _attach_proxy_fakes(app, fake_redis)
 

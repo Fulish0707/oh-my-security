@@ -125,6 +125,7 @@ def test_guard_proxy_forwards_get_post_and_redacts_secrets():
     app = create_guard_app(
         upstream_url="http://any-app:8080",
         upstream_transport=httpx.MockTransport(handler),
+        trusted_proxy_cidrs="*",
     )
     fake_redis = _FakeRedis()
     shipper = _attach_fakes(app, fake_redis)
@@ -181,6 +182,7 @@ def test_guard_proxy_blocklist_403_and_expired_ttl_passthrough():
     app = create_guard_app(
         upstream_url="http://any-app:8080",
         upstream_transport=httpx.MockTransport(handler),
+        trusted_proxy_cidrs="*",
     )
     fake_redis = _FakeRedis()
     now = datetime.now(timezone.utc)
@@ -229,6 +231,7 @@ def test_guard_proxy_canary_trap_short_circuits_and_triggers_tier1():
     app = create_guard_app(
         upstream_url="http://any-app:8080",
         upstream_transport=httpx.MockTransport(handler),
+        trusted_proxy_cidrs="*",
     )
     fake_redis = _FakeRedis()
     shipper = _attach_fakes(app, fake_redis)
@@ -332,6 +335,7 @@ async def test_closed_loop_guard_proxy_to_blue_core_blocks_followup():
     app = create_guard_app(
         upstream_url="http://any-app:8080",
         upstream_transport=httpx.MockTransport(handler),
+        trusted_proxy_cidrs="*",
     )
     fake_redis = _FakeRedis()
     shipper = _attach_fakes(app, fake_redis)
